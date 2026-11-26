@@ -1,0 +1,22 @@
+[Unit]
+Description=Barcode Vorratsverwaltung
+After=local-fs.target
+
+[Service]
+Type=simple
+User=barcode-vorrat
+Group=barcode-vorrat
+WorkingDirectory=/var/lib/barcode-vorrat
+ExecStart=/usr/bin/python3 /opt/barcode-vorrat/app.py --config /etc/barcode-vorrat/config.json
+Restart=on-failure
+RestartSec=3
+TimeoutStopSec=30
+Environment=PYTHONUNBUFFERED=1
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/barcode-vorrat
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target

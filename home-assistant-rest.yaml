@@ -1,0 +1,16 @@
+# In configuration.yaml übernehmen. Bei vorhandenem rest: nur den Listeneintrag ergänzen.
+rest:
+  - resource: http://pizero.local:8765/api/v1/inventory
+    headers:
+      Authorization: !secret barcode_vorrat_authorization
+    scan_interval: 30
+    timeout: 5
+    sensor:
+      - name: Barcode Vorrat Bestand
+        unique_id: barcode_vorrat_rest_inventory
+        value_template: "{{ value_json.total_quantity }}"
+        json_attributes:
+          - product_count
+          - categories
+          - items
+        icon: mdi:food-apple

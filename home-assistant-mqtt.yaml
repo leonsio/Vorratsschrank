@@ -1,0 +1,12 @@
+# Für die vollständige Liste zusätzlich zu MQTT Discovery.
+# Bei vorhandenem mqtt: / sensor: den Listeneintrag dort einfügen.
+mqtt:
+  sensor:
+    - name: Barcode Vorrat Bestand
+      unique_id: barcode_vorrat_mqtt_inventory
+      state_topic: barcode-vorrat/inventory
+      value_template: "{{ value_json.total_quantity }}"
+      json_attributes_topic: barcode-vorrat/inventory
+      json_attributes_template: "{{ dict(product_count=value_json.product_count, categories=value_json.categories, items=value_json['items']) | tojson }}"
+      availability_topic: barcode-vorrat/availability
+      icon: mdi:food-apple

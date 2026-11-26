@@ -1,0 +1,23 @@
+# Im Dashboard eine manuelle Karte hinzufügen und diesen Inhalt einfügen.
+type: markdown
+title: Vorrat
+entity_id:
+  - sensor.barcode_vorrat_bestand
+content: |
+  {% set entity = 'sensor.barcode_vorrat_bestand' %}
+  {% set items = state_attr(entity, 'items') %}
+  {# Optional: Für Produktbilder '', z. B. durch 'http://pizero.local:8765', ersetzen. #}
+  {% set images = '' %}
+  {% if not has_value(entity) or items is none %}
+  Bestand momentan nicht verfügbar.
+  {% elif not items %}
+  Der Vorrat ist leer.
+  {% else %}
+  **{{ states(entity) }} Stück · {{ state_attr(entity, 'product_count') }} Produkte**
+
+  | Produkt | Anzahl | MHD |
+  | :-- | --: | :-- |
+  {% for item in items -%}
+  | {% if images and item.image_path %}<img src="{{ images ~ item.image_path }}" width="40" alt="">{% endif %} {{ item.name | e | replace('|', '&#124;') }}<br>{{ item.category | e | replace('|', '&#124;') }} | {{ item.quantity }} | {% for lot in item.lots if lot.best_before %}{{ strptime(lot.best_before, '%Y-%m-%d').strftime('%d.%m.%Y') }} (×{{ lot.quantity }}){% if not loop.last %}<br>{% endif %}{% else %}—{% endfor %} |
+  {% endfor -%}
+  {% endif %}

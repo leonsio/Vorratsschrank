@@ -1,0 +1,200 @@
+import json
+import re
+import sqlite3
+from datetime import date
+
+
+def valid_ean(code):
+    if not re.fullmatch(r'(?:[0-9]{8}|[0-9]{12,14})', code):
+        return False
+    return (sum(int(n) * (3 if i % 2 == 0 else 1)
+                for i, n in enumerate(reversed(code[:-1]))) + int(code[-1])) % 10 == 0
+
+
+class Store:
+    def __init__(self, path):
+        self.db = sqlite3.connect(path)
+        self.db.row_factory = sqlite3.Row
+        self.db.execute('PRAGMA foreign_keys=ON')
+        self.db.executescript("""
+            CREATE TABLE IF NOT EXISTS categories (
+                id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, normalized TEXT UNIQUE
+            );
+            INSERT OR IGNORE INTO categories VALUES (1, 'Ohne Kategorie', NULL);
+            CREATE TABLE IF NOT EXISTS products (
+                ean TEXT PRIMARY KEY, metadata TEXT NOT NULL DEFAULT '{}',
+                custom_name TEXT, shelf_life_days INTEGER
+            );
+            CREATE TABLE IF NOT EXISTS stock (
+                ean TEXT REFERENCES products NOT NULL, category_id INTEGER REFERENCES categories NOT NULL,
+                best_before TEXT NOT NULL DEFAULT '', quantity INTEGER NOT NULL CHECK(quantity > 0),
+                PRIMARY KEY (ean, category_id, best_before)
+            );
+            CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value INTEGER NOT NULL);
+        """)
+        with self.db:
+            if self.db.execute("SELECT 1 FROM sqlite_master WHERE name='inventory' AND type='table'").fetchone():
+                self.db.execute('INSERT OR IGNORE INTO products(ean) SELECT ean FROM inventory')
+                self.db.execute('INSERT INTO stock(ean, category_id, quantity) SELECT ean, 1, quantity FROM inventory')
+                self.db.execute('DROP TABLE inventory')
+        self.revision = 0
+
+    def categories(self):
+        return [dict(row) for row in self.db.execute(
+            'SELECT id, name FROM categories ORDER BY id != 1, normalized')]
+
+    def default_category(self):
+        row = self.db.execute(
+            "SELECT c.id FROM settings s JOIN categories c ON s.value=c.id WHERE s.key='default_category'"
+        ).fetchone()
+        return row[0] if row else 1
+
+    def set_default_category(self, category_id):
+        if not self.db.execute('SELECT 1 FROM categories WHERE id=?', (category_id,)).fetchone():
+            raise ValueError('Kategorie existiert nicht')
+        self.save_setting('default_category', category_id)
+
+    def save_category(self, name, category_id=None):
+        name = name.strip()
+        if not name or len(name) > 40 or name.casefold() == 'ohne kategorie':
+            raise ValueError('Anderen Namen eingeben')
+        if category_id == 1:
+            raise ValueError('„Ohne Kategorie“ ist fest vorgegeben')
+        try:
+            with self.db:
+                if category_id is None:
+                    self.db.execute('INSERT INTO categories(name, normalized) VALUES (?, ?)', (name, name.casefold()))
+                else:
+                    self.db.execute('UPDATE categories SET name=?, normalized=? WHERE id=?',
+                                    (name, name.casefold(), category_id))
+        except sqlite3.IntegrityError as error:
+            raise ValueError('Name bereits vergeben') from error
+        self.revision += 1
+
+    def delete_category(self, category_id):
+        if category_id == 1:
+            raise ValueError('„Ohne Kategorie“ ist fest vorgegeben')
+        with self.db:
+            for row in self.db.execute('SELECT * FROM stock WHERE category_id=?', (category_id,)).fetchall():
+                self.add_lot(row['ean'], 1, row['best_before'], row['quantity'])
+            self.db.execute('DELETE FROM stock WHERE category_id=?', (category_id,))
+            self.db.execute('DELETE FROM categories WHERE id=?', (category_id,))
+            self.db.execute("DELETE FROM settings WHERE key='default_category' AND value=?", (category_id,))
+        self.revision += 1
+
+    def add_lot(self, ean, category_id, best_before, quantity=1):
+        self.db.execute("""
+            INSERT INTO stock VALUES (?, ?, ?, ?) ON CONFLICT(ean, category_id, best_before)
+            DO UPDATE SET quantity=quantity+excluded.quantity
+        """, (ean, category_id, best_before, quantity))
+
+    def remove_unit(self, ean, category_id, best_before):
+        args = (ean, category_id, best_before)
+        condition = ' WHERE ean=? AND category_id=? AND best_before=?'
+        removed = self.db.execute('DELETE FROM stock' + condition + ' AND quantity=1', args).rowcount
+        return removed or self.db.execute('UPDATE stock SET quantity=quantity-1' + condition, args).rowcount
+
+    def barcode_key(self, code):
+        # A GTIN-14 with zero padding may be the same consumer code as an EAN or UPC.
+        variants = [code[-length:] for length in (8, 12, 13, 14)
+                    if len(code) >= length and not code[:-length].strip('0') and valid_ean(code[-length:])]
+        for variant in (code, *variants):
+            if self.db.execute('SELECT 1 FROM products WHERE ean=?', (variant,)).fetchone():
+                return variant
+        return variants[0] if len(code) == 14 and variants else code
+
+    def change(self, ean, mode, category_id=1, best_before=None):
+        if not valid_ean(ean) or mode not in ('in', 'out'):
+            raise ValueError('Ungültige EAN oder Aktion')
+        if best_before:
+            best_before = date.fromisoformat(best_before).isoformat()
+        with self.db:
+            if mode == 'in':
+                self.db.execute('INSERT OR IGNORE INTO products(ean) VALUES (?)', (ean,))
+                self.add_lot(ean, category_id, best_before or '')
+            else:
+                lots = self.lots(ean, category_id)
+                if best_before:
+                    matching = [lot for lot in lots if lot['best_before'] == best_before]
+                    lots = matching or [lot for lot in lots if lot['best_before'] is None]
+                if not lots:
+                    return 0, False
+                self.remove_unit(ean, category_id, lots[0]['best_before'] or '')
+            quantity = self.db.execute(
+                'SELECT COALESCE(SUM(quantity),0) FROM stock WHERE ean=? AND category_id=?',
+                (ean, category_id)).fetchone()[0]
+        self.revision += 1
+        return quantity, True
+
+    def lots(self, ean, category_id):
+        return [dict(row) for row in self.db.execute("""
+            SELECT NULLIF(best_before, '') AS best_before, quantity FROM stock
+            WHERE ean=? AND category_id=? ORDER BY stock.best_before='', stock.best_before
+        """, (ean, category_id))]
+
+    def set_best_before(self, ean, category_id, old, new):
+        if new:
+            new = date.fromisoformat(new).isoformat()
+        old, new = old or '', new or ''
+        if old != new:
+            with self.db:
+                if not self.remove_unit(ean, category_id, old):
+                    raise ValueError('Kein Stück vorhanden')
+                self.add_lot(ean, category_id, new)
+            self.revision += 1
+
+    def delete(self, ean, category_id):
+        with self.db:
+            self.db.execute('DELETE FROM stock WHERE ean=? AND category_id=?', (ean, category_id))
+        self.revision += 1
+
+    def save_metadata(self, ean, metadata):
+        with self.db:
+            self.db.execute('INSERT INTO products(ean, metadata) VALUES (?, ?) ON CONFLICT(ean) '
+                            'DO UPDATE SET metadata=excluded.metadata', (ean, json.dumps(metadata)))
+        self.revision += 1
+
+    def edit_product(self, ean, field, value):
+        if field not in ('custom_name', 'shelf_life_days'):
+            raise ValueError('Unbekanntes Feld')
+        if field == 'shelf_life_days' and value is not None and not 1 <= value <= 36500:
+            raise ValueError('1–36500 Tage eingeben')
+        with self.db:
+            self.db.execute(f'UPDATE products SET {field}=? WHERE ean=?', (value, ean))
+        self.revision += 1
+
+    def product(self, ean, row=None):
+        if row is None:
+            row = self.db.execute('SELECT * FROM products WHERE ean=?', (ean,)).fetchone()
+        data = json.loads(row['metadata']) if row else {}
+        data['ean'] = ean
+        data['name'] = (row['custom_name'] if row else None) or data.get('name') or ean
+        if row and row['shelf_life_days'] is not None:
+            data['shelf_life_days'] = row['shelf_life_days']
+        return data
+
+    def items(self):
+        return [tuple(row) for row in self.db.execute(
+            'SELECT ean, SUM(quantity) FROM stock GROUP BY ean ORDER BY ean')]
+
+    def inventory(self):
+        result = []
+        for row in self.db.execute("""
+            SELECT p.*, c.id AS category_id, c.name AS category, SUM(s.quantity) AS quantity
+            FROM stock s JOIN products p ON p.ean=s.ean JOIN categories c ON c.id=s.category_id
+            GROUP BY p.ean, c.id
+        """):
+            item = self.product(row['ean'], row)
+            item.update(category_id=row['category_id'], category=row['category'],
+                        quantity=row['quantity'], lots=self.lots(row['ean'], row['category_id']))
+            result.append(item)
+        return sorted(result, key=lambda i: (i['category_id'] == 1, i['category'].casefold(), i['name'].casefold()))
+
+    def setting(self, key, default):
+        row = self.db.execute('SELECT value FROM settings WHERE key=?', (key,)).fetchone()
+        return row[0] if row else default
+
+    def save_setting(self, key, value):
+        with self.db:
+            self.db.execute('INSERT INTO settings VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value',
+                            (key, value))

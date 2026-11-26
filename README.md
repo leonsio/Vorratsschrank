@@ -1,1 +1,118 @@
 # Vorratsschrank
+
+Lokale Barcode-Vorratsverwaltung für Raspberry Pi Zero W mit Waveshare 3,5″ Capacitive Touch LCD (320 × 480). Die App unterstützt den GROW GM865 über UART und Scanner im USB-Tastaturmodus.
+
+- Check-in und Check-out mit frei wählbarer Standardkategorie
+- Stückzahlen, Produktbilder und Mindesthaltbarkeitsdaten lokal in SQLite und im Bildcache
+- Bestandsanzeige in Home Assistant über REST oder MQTT
+
+## Installation auf Raspberry Pi OS
+
+Falls Git fehlt, zuerst `sudo apt install git` ausführen.
+
+```bash
+git clone https://github.com/leonsio/Vorratsschrank.git
+cd Vorratsschrank
+sudo bash install.sh
+sudo nano /etc/barcode-vorrat/config.json
+```
+
+UART ist voreingestellt. In der installierten Konfiguration ggf. den Gerätepfad und die am Scanner eingestellte Baudrate anpassen. Details stehen unter [Scanner](#scanner). SPI und I²C werden vom Installationsskript aktiviert. Falls sie vorher deaktiviert waren, den Pi neu starten. Danach den Dienst aktivieren:
+
+```bash
+sudo systemctl enable --now barcode-vorrat
+sudo journalctl -u barcode-vorrat -f
+```
+
+[config.json](config.json) im Repository enthält die Beispielwerte. Gerätespezifische Einstellungen und Zugangsdaten gehören in die installierte Konfiguration unter `/etc/barcode-vorrat/config.json`.
+
+## Vorhandene Installation aktualisieren
+
+Wer bisher aus einem ZIP installiert hat, klont das Repository einmal wie oben und wechselt in den Ordner `Vorratsschrank`. Bei einem vorhandenen Git-Checkout genügt `git pull --ff-only`. Anschließend bei Verwendung des Standard-Datenverzeichnisses:
+
+```bash
+sudo systemctl stop barcode-vorrat
+sudo tar -czf "$HOME/barcode-vorrat-vor-update-$(date +%F-%H%M%S).tar.gz" -C / var/lib/barcode-vorrat etc/barcode-vorrat
+sudo bash update.sh
+```
+
+Beim ersten Start übernimmt die App die alte SQLite-Bestandsliste nach **Ohne Kategorie** und verwendet den vorhandenen Bildcache. `update.sh` ohne Argument übernimmt die vorhandene Scanner- und Displaykonfiguration. Falls dort für einen UART-Scanner ausdrücklich `"scanner_mode": "usb"` gesetzt ist, den Wert auf `uart` ändern und den Dienst neu starten.
+
+## Scanner
+
+- **USB HID** · `"scanner_mode": "usb"`, unter `scanner` den Pfad aus `/dev/input/by-id/` mit `-event-kbd` eintragen. Scanner auf Germany und Enter als Suffix einstellen. Das optionale Argument `sudo bash update.sh /dev/input/by-id/…-event-kbd` setzt den USB-Modus und deaktiviert den alten GPIO-Auslöser.
+- **UART** · `"scanner_mode": "uart"`, `"uart_port": "/dev/serial0"` und die am Scanner eingestellte Baudrate unter `uart_baudrate` eintragen. `9600` im Muster ist ein Konfigurationswert. Bei GPIO-UART über `sudo raspi-config` die serielle Login-Konsole ausschalten und die serielle Hardware aktivieren. Bei USB-Seriell-Adaptern den tatsächlich zugewiesenen Port verwenden. Scanner auf CR oder LF als Abschluss konfigurieren. `uart_gap_ms` legt zusätzlich das Zeitlimit für Geräte ohne Abschlusszeichen fest (0 deaktiviert das Zeitlimit). Die App liest UART; den Lese-/Auto-Sense-Modus am Scanner einstellen.
+- Der optionale GPIO-Auslöser (`scanner_gpio_trigger`, `scanner_trigger_gpio`) bleibt für den früheren Tasteranschluss verfügbar.
+- Bei der Bild- und Touch-Ausrichtung gelten weiterhin `lcd_madctl`, `lcd_invert`, `touch_swap_xy`, `touch_flip_x`, `touch_flip_y`. Anschlussdetails stehen bei [Waveshare](https://www.waveshare.com/wiki/3.5inch_Capacitive_Touch_LCD).
+
+```bash
+sudo systemctl restart barcode-vorrat
+sudo journalctl -u barcode-vorrat -f
+```
+
+## Bedienung
+
+1. **Check-in** oder **Check-out** wählen. Oben steht die aktuelle Kategorie. Antippen, um vor oder zwischen Scans zu wechseln. Jede neue Scan-Sitzung startet in der unter **Einstellungen → Standardkategorie** gewählten Kategorie. Ein Wechsel im Scan-Menü gilt nur für die laufende Sitzung. Check-out bucht nur aus der gewählten Kategorie.
+2. **Verwaltung** zeigt Produkte mit Bild, Name und Stückzahl. Über **Alle Kategorien** filtern. **+** fügt ein Stück hinzu. **−** oder gewöhnlicher Check-out entfernt ein Stück mit dem frühesten vorhandenen MHD, danach Stücke ohne MHD. Bei null verschwindet die Zeile.
+3. Ein Produkt antippen, um Marke, Packungsgröße, Zutaten und weitere verfügbare Daten zu sehen, den Namen anzupassen oder den Bestand in dieser Kategorie zu löschen. Unter **MHD** steht jede Datumsgruppe mit Stückzahl. Antippen, um das Datum für jeweils ein Stück zu setzen, zu ändern oder zu leeren. Typische Haltbarkeit lässt sich separat als Anzahl Tage hinterlegen. Das Tagesdatum des Check-ins wird dafür nicht als Herstellungsdatum verwendet.
+4. Unter **Einstellungen** lassen sich Kategorien erstellen und umbenennen. Beim Löschen einer Kategorie werden die Stücke samt MHD nach **Ohne Kategorie** verschoben. Wird die gewählte Standardkategorie gelöscht, gilt wieder **Ohne Kategorie**. Scan- und Display-Timeout lassen sich zwischen 5 und 3600 Sekunden einstellen. Der erste Touch bei schlafendem Display weckt es.
+
+### Produktdaten
+
+Bestand, Produktdaten, Kategorien und Timeouts liegen in `/var/lib/barcode-vorrat/inventory.sqlite3`. Der Bildcache liegt daneben unter `images/`. Die Anwendung bucht auch offline. Für neue oder beim Öffnen sichtbare Altprodukte sucht sie asynchron zuerst bei [Open Food Facts](https://openfoodfacts.github.io/documentation/docs/Product-Opener/v2/products/get-product-by-code/). `lookup_contact` kann eine Kontaktadresse für den dort empfohlenen User-Agent enthalten.
+
+Fehlen die Produktdaten, sucht die App bei idealo und Amazon auf öffentlich zugänglichen Detailseiten. Sie übernimmt strukturierte Daten mit passender GTIN. Bei blockierten Anfragen oder ohne passende Daten bleibt die EAN als Name, bis du einen Namen eingibst. Mit `"shop_lookup": false` lässt sich der Shop-Abruf abschalten. Die typische Haltbarkeit wird nur aus einer expliziten Anzahl Tage übernommen oder manuell eingetragen. Eine bloße EAN enthält kein MHD der Packung. Über UART übernimmt die App ein MHD, wenn das Scanergebnis einen unterstützten GS1-Datensatz mit GTIN (01) und MHD (15) enthält. Dazu muss der Scanner die GS1-Kennung und gegebenenfalls das Gruppentrennzeichen ausgeben. Beim Check-out wird dann zuerst ein Stück mit passendem Datum gesucht, danach eines ohne Datum.
+
+## Home Assistant
+
+REST und MQTT sind einzeln oder gemeinsam aktivierbar. Die Schnittstellen liefern Bestandsdaten für die Anzeige. Die Buchungen und Änderungen erfolgen am Touchdisplay.
+
+### REST
+
+In `/etc/barcode-vorrat/config.json` ergänzen. Das Token ersetzen. `0.0.0.0` lauscht auf den Netzwerkschnittstellen des Pi und funktioniert bereits, wenn seine IP beim Start noch nicht zugeteilt ist.
+
+```json
+"rest": {
+  "enabled": true,
+  "host": "0.0.0.0",
+  "port": 8765,
+  "token": "EIN-LANGES-ZUFAELLIGES-TOKEN",
+  "public_images": false
+}
+```
+
+1. [home-assistant-rest.yaml](home-assistant-rest.yaml) in die HA-Konfiguration übernehmen und die URL auf den Pi setzen. In `secrets.yaml` `barcode_vorrat_authorization: "Bearer EIN-LANGES-ZUFAELLIGES-TOKEN"` ergänzen.
+2. HA-Konfiguration prüfen und neu laden bzw. HA neu starten. Der Sensor **Barcode Vorrat Bestand** enthält die Stückzahl und die Attribute `items`, `categories`, `product_count`.
+3. [home-assistant-karte.yaml](home-assistant-karte.yaml) als manuelle Karte einfügen. Abweichende Sensor-ID an beiden Stellen der Karte anpassen.
+
+Die Endpunkte sind `GET /api/v1/inventory` und `GET /api/v1/images/<EAN>.jpg`. REST verwendet HTTP und ist fürs Heimnetz vorgesehen. Für Bilder in der HA-Karte `public_images` aktivieren und in der Karte die Basis-URL eintragen. Die Bilder sind dann im Heimnetz ohne Token abrufbar. Das verwendete Gerät muss den Pi erreichen können. Ein über HTTPS geöffneter HA-Client benötigt auch für die Bilder eine HTTPS-Adresse.
+
+### MQTT
+
+Beispiel für die Pi-Konfiguration, Broker-Adresse und Zugangsdaten ersetzen:
+
+```json
+"mqtt": {
+  "enabled": true,
+  "host": "192.168.1.10",
+  "port": 1883,
+  "username": "barcode-vorrat",
+  "password": "BROKER-PASSWORT",
+  "tls": false,
+  "topic": "barcode-vorrat",
+  "device_id": "barcode_vorrat",
+  "discovery": true
+}
+```
+
+Die [MQTT-Integration](https://www.home-assistant.io/integrations/mqtt/) erkennt automatisch den Sensor **Vorrat Stückzahl**. Für die Liste mit Kategorien, Stückzahlen und MHD zusätzlich [home-assistant-mqtt.yaml](home-assistant-mqtt.yaml) übernehmen. Dieser Sensor heißt **Barcode Vorrat Bestand** und passt zur mitgelieferten Karte. Für Bilder zusätzlich REST aktivieren. Wenn du REST- und MQTT-Listensensor gleichzeitig anlegst, in der Karte die gewünschte Sensor-ID auswählen.
+
+Der Pi publiziert `barcode-vorrat/summary`, `barcode-vorrat/inventory` und `barcode-vorrat/availability` mit QoS 1 und Retain. Bei mehreren Geräten `topic` und `device_id` je Gerät ändern. Für TLS `tls: true` und den TLS-Port des Brokers setzen, optional `ca_certs` als Pfad zur CA-Datei.
+
+## Prüfung ohne Hardware
+
+Nach Installation der Python-Abhängigkeiten laufen die Tests mit `python3 -m unittest -v`. `python3 app.py --preview --config config.json` erzeugt ein PNG des Hauptmenüs. Dazu `data_dir` in einer lokalen Konfigurationskopie auf einen beschreibbaren Testordner setzen.
+
+## Lizenz
+
+[MIT](LICENSE)
