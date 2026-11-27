@@ -25,7 +25,7 @@ from urllib.parse import parse_qs, urlsplit
 
 from PIL import Image
 
-from images import Images, product_image, save_jpeg
+from images import product_image, save_jpeg
 from inventory_api import apply_inventory_action
 from store import Store, valid_ean
 
@@ -634,7 +634,13 @@ Währenddessen bitte nicht scannen oder über Home Assistant buchen.</p>
         self.server.store.request_lookup(ean, 3)
 
     def defer_lookup(self, ean, *, scanned=False):
-        return self.server.store.request_lookup(ean, 1)
+        store = self.server.store
+        last = store.lookup_history().get(ean)
+        if store.product(ean)['name'] != ean and product_image(self.server.image_root, ean).is_file():
+            return False
+        if last is not None and time.time() - last < 300:
+            return False
+        return store.request_lookup(ean, 1)
 
     def book(self, form):
         try:

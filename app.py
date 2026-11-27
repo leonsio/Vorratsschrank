@@ -183,7 +183,6 @@ class App:
         self.pending = {}
         self.next_lookup = self.since
         self.next_queue_poll = self.since
-        self.store.reset_lookup_queue()
         self.index_queue = deque()
         self.indexing_product = None
         self.index_total = None
@@ -572,6 +571,7 @@ def main():
         app.pool.shutdown()
         app.store.db.close()
         return
+    app.store.reset_lookup_queue()
     if config.get('scanner_mode', 'uart') != 'uart' and config.get('scanner_gpio_trigger', False):
         trigger = ScannerTrigger(config.get('scanner_trigger_gpio', 26))
         app.set_trigger = trigger.set_active
