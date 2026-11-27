@@ -42,9 +42,9 @@ with NamedTemporaryFile(mode='w', dir=path.parent, delete=False) as temp:
         temporary_path.unlink(missing_ok=True)
 PYCONFIG
 fi
-if ! /usr/bin/python3 -c 'import serial, paho.mqtt.client' 2>/dev/null; then
+if ! /usr/bin/python3 -c 'import serial, paho.mqtt.client, lxml' 2>/dev/null; then
   apt-get update
-  apt-get install -y python3-serial python3-paho-mqtt
+  apt-get install -y python3-serial python3-paho-mqtt python3-lxml
 fi
 usermod -aG dialout barcode-vorrat
 systemctl stop barcode-vorrat

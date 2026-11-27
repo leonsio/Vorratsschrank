@@ -6,7 +6,7 @@ if [ "$(id -u)" -ne 0 ]; then
 fi
 cd -- "$(dirname -- "$0")"
 apt-get update
-apt-get install -y python3-pil python3-numpy python3-spidev python3-smbus python3-gpiozero python3-rpi.gpio python3-evdev python3-serial python3-paho-mqtt python3-requests python3-bs4 fonts-dejavu-core
+apt-get install -y python3-pil python3-numpy python3-spidev python3-smbus python3-gpiozero python3-rpi.gpio python3-evdev python3-serial python3-paho-mqtt python3-requests python3-bs4 python3-lxml fonts-dejavu-core
 raspi-config nonint do_spi 0
 raspi-config nonint do_i2c 0
 id barcode-vorrat >/dev/null 2>&1 || useradd --system --user-group --home-dir /var/lib/barcode-vorrat --shell /usr/sbin/nologin barcode-vorrat

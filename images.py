@@ -9,7 +9,7 @@ from tempfile import NamedTemporaryFile
 from urllib.parse import urljoin, urlsplit
 
 import requests
-from bs4 import BeautifulSoup
+from bs4 import BeautifulSoup, FeatureNotFound
 from PIL import Image, ImageOps
 
 
@@ -242,6 +242,13 @@ class Images:
                    or node.get('src') or node.get('href'))
             if url:
                 images.append(url)
+        if detail and not images:
+            # Some shops expose only a product photo with an exact title as alt text.
+            for node in root.select('img[alt]'):
+                if text_value(node.get('alt')).casefold() == name.casefold():
+                    url = node.get('data-src') or node.get('src')
+                    if url:
+                        images.append(url)
         brand = root.select_one('[itemprop="brand"]')
         return dict(name=name, image=images,
                     brand=text_value(self.node_value(brand)) if brand else '')
@@ -336,10 +343,7 @@ class Images:
         data = self.download(url, 3_000_000)
         try:
             return BeautifulSoup(data, 'lxml')
-        except Exception as error:
-            from bs4 import FeatureNotFound
-            if not isinstance(error, FeatureNotFound):
-                raise
+        except FeatureNotFound:
             return BeautifulSoup(data, 'html.parser')
 
     def products(self, obj):
