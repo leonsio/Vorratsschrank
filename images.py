@@ -37,9 +37,9 @@ class Images:
     def cached(self, ean):
         return (self.root / (ean + '.jpg')).is_file()
 
-    def cache_image(self, ean, urls):
-        if self.cached(ean):
-            return
+    def cache_image(self, ean, urls, replace_image=False):
+        if self.cached(ean) and not replace_image:
+            return True
         target = self.root / (ean + '.jpg')
         for url in urls:
             if not isinstance(url, str) or urlsplit(url).scheme != 'https':
@@ -53,15 +53,19 @@ class Images:
                     temporary = target.with_suffix('.tmp')
                     image.save(temporary, 'JPEG')
                     temporary.replace(target)
-                return
+                return True
             except (requests.RequestException, ValueError, OSError, Image.DecompressionBombError) as error:
                 logging.info('Produktbild nicht abrufbar: %s', error)
 
-    def lookup(self, ean):
-        shop = self.shop_lookup(ean) if self.shops and not self.cached(ean) else {}
-        return {**shop, **self.food_lookup(ean)}
+        return False
 
-    def food_lookup(self, ean):
+    def lookup(self, ean, replace_image=False):
+        shop, image_saved = {}, False
+        if self.shops and (replace_image or not self.cached(ean)):
+            shop, image_saved = self.shop_lookup(ean, replace_image)
+        return {**shop, **self.food_lookup(ean, replace_image and not image_saved)}
+
+    def food_lookup(self, ean, replace_image=False):
         fields = ('product_name_de,product_name,brands,quantity,ingredients_text_de,'
                   'ingredients_text,nutriscore_grade,categories,shelf_life_days')
         url = f'https://world.openfoodfacts.org/api/v2/product/{ean}.json?fields={fields},image_front_url,image_url'
@@ -72,7 +76,7 @@ class Images:
             product = response.json().get('product') or {}
             name = text_value(product.get('product_name_de') or product.get('product_name'))
             if product and (name or product.get('image_front_url') or product.get('image_url')):
-                self.cache_image(ean, [product.get('image_front_url'), product.get('image_url')])
+                self.cache_image(ean, [product.get('image_front_url'), product.get('image_url')], replace_image)
                 result = {
                     'name': name, 'brand': text_value(product.get('brands')),
                     'package_size': text_value(product.get('quantity')),
@@ -92,7 +96,7 @@ class Images:
         if re.fullmatch(r'[0-9]{1,5}', str(value)) and 1 <= int(value) <= 36500:
             result['shelf_life_days'] = int(value)
 
-    def shop_lookup(self, ean):
+    def shop_lookup(self, ean, replace_image=False):
         shops = (
             ('idealo', 'https://www.idealo.de', '/preisvergleich/MainSearchProductCategory.html?q=', '/OffersOfProduct/'),
             ('Amazon', 'https://www.amazon.de', '/s?k=', '/dp/'),
@@ -121,17 +125,18 @@ class Images:
                             images = product.get('image') or []
                             if isinstance(images, (str, dict)):
                                 images = [images]
-                            self.cache_image(ean, [i.get('url') if isinstance(i, dict) else i for i in images[:3]])
+                            image_saved = self.cache_image(
+                                ean, [i.get('url') if isinstance(i, dict) else i for i in images[:3]], replace_image)
                             brand = product.get('brand')
                             result = dict(name=name, source=source, source_url=link,
                                         brand=text_value(brand.get('name') if isinstance(brand, dict) else brand))
-                            if self.cached(ean):
-                                return result
+                            if image_saved:
+                                return {key: value for key, value in result.items() if value}, True
                             if not fallback:
                                 fallback = result
             except (requests.RequestException, ValueError) as error:
                 logging.info('%s-Suche nicht verfügbar: %s', source, error)
-        return fallback
+        return {key: value for key, value in fallback.items() if value}, False
 
     def page(self, url):
         return BeautifulSoup(self.download(url, 3_000_000), 'html.parser')

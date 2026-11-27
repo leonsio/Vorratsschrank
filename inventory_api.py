@@ -36,7 +36,14 @@ def apply_inventory_action(store, lookup, data):
         return {'ean': ean, 'quantity': quantity}
     if not store.lots(ean, category):
         raise ValueError('Produkt ist hier nicht im Bestand')
-    if action == 'rename':
+    if action == 'refresh':
+        return {'ean': ean, 'queued': lookup(ean, manual=True)}
+    if action == 'move':
+        target = data.get('target_category_id')
+        if type(target) is not int or target not in {c['id'] for c in store.categories()}:
+            raise ValueError('Zielkategorie existiert nicht')
+        store.move(ean, category, target)
+    elif action == 'rename':
         name = data.get('name')
         if not isinstance(name, str) or len(name.strip()) > 120:
             raise ValueError('Produktname ist ungültig')

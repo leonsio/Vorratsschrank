@@ -149,8 +149,22 @@ class Store:
             self.db.execute('DELETE FROM stock WHERE ean=? AND category_id=?', (ean, category_id))
         self.revision += 1
 
+    def move(self, ean, category_id, target_category_id):
+        if category_id == target_category_id:
+            return
+        with self.db:
+            lots = self.lots(ean, category_id)
+            if not lots:
+                raise ValueError('Produkt ist hier nicht im Bestand')
+            for lot in lots:
+                self.add_lot(ean, target_category_id, lot['best_before'] or '', lot['quantity'])
+            self.db.execute('DELETE FROM stock WHERE ean=? AND category_id=?', (ean, category_id))
+        self.revision += 1
+
     def save_metadata(self, ean, metadata):
         with self.db:
+            row = self.db.execute('SELECT metadata FROM products WHERE ean=?', (ean,)).fetchone()
+            metadata = {**(json.loads(row['metadata']) if row else {}), **metadata}
             self.db.execute('INSERT INTO products(ean, metadata) VALUES (?, ?) ON CONFLICT(ean) '
                             'DO UPDATE SET metadata=excluded.metadata', (ean, json.dumps(metadata)))
         self.revision += 1
@@ -199,4 +213,3 @@ class Store:
         with self.db:
             self.db.execute('INSERT INTO settings VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value',
                             (key, value))
-

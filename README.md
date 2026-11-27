@@ -61,6 +61,8 @@ sudo journalctl -u barcode-vorrat -f
 
 Bestand, Produktdaten, Kategorien und Timeouts liegen in `/var/lib/barcode-vorrat/inventory.sqlite3`. Der Bildcache liegt daneben unter `images/`. Die Anwendung bucht auch offline. Für Produktbilder sucht die App im Hintergrund zuerst bei idealo und dann bei Amazon nach passenden GTIN-Treffern. [Open Food Facts](https://openfoodfacts.github.io/documentation/docs/Product-Opener/v2/products/get-product-by-code/) liefert zusätzliche Produktdaten und dient als Bildquelle, falls kein Shop-Bild verfügbar ist. Bereits gespeicherte Bilder werden weiterverwendet. Mit `"shop_lookup": false` lassen sich die Shop-Abfragen abschalten. `lookup_contact` kann eine Kontaktadresse für Open Food Facts enthalten.
 
+Der Dienst prüft vorhandene Artikel automatisch im Hintergrund. Nach einem Suchversuch wartet er bei fehlendem Namen oder Bild eine Stunde und bei vollständigen Einträgen sieben Tage. Nach einem Dienstneustart beginnt die Prüfung von vorn. Der manuelle Refresh in Home Assistant sucht sofort erneut nach Daten und einem Bild. Ein vorhandenes Bild bleibt erhalten, falls kein neues geladen werden kann.
+
 Beim Check-in oder Check-out erscheint sofort ein Haken für eine erfolgreiche Buchung. Bis ein Produktname verfügbar ist, steht dort die EAN. Ein Bild erscheint, sobald es lokal verfügbar ist. Die typische Haltbarkeit wird nur aus einer expliziten Anzahl Tage übernommen oder manuell eingetragen. Eine bloße EAN enthält kein MHD der Packung. Über UART übernimmt die App ein MHD, wenn das Scanergebnis einen unterstützten GS1-Datensatz mit GTIN (01) und MHD (15) enthält. Dazu muss der Scanner die GS1-Kennung und gegebenenfalls das Gruppentrennzeichen ausgeben. Beim Check-out wird dann zuerst ein Stück mit passendem Datum gesucht, danach eines ohne Datum.
 
 ## Home Assistant
@@ -116,4 +118,3 @@ Nach Installation der Python-Abhängigkeiten laufen die Tests mit `python3 -m un
 ## Lizenz
 
 [MIT](LICENSE)
-

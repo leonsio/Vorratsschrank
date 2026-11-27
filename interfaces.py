@@ -209,7 +209,9 @@ class Interfaces:
         for item in items:
             totals[item['category_id']] += item['quantity']
             ean = item['ean']
-            item['image_path'] = '/api/v1/images/' + ean + '.jpg' if (self.images / (ean + '.jpg')).is_file() else None
+            image = self.images / (ean + '.jpg')
+            item['image_path'] = '/api/v1/images/' + image.name if image.is_file() else None
+            item['image_version'] = str(image.stat().st_mtime_ns) if item['image_path'] else None
         categories = self.store.categories()
         for category in categories:
             category['quantity'] = totals[category['id']]
@@ -227,4 +229,3 @@ class Interfaces:
             self.rest.close()
         if self.mqtt:
             self.mqtt.close()
-

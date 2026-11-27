@@ -20,6 +20,9 @@ from uart import decode_scan, uart_scanner
 
 IDLE_TIMEOUT = 60
 RETRIGGER_DELAY = 0.75
+LOOKUP_TICK = 30
+LOOKUP_RETRY = 3600
+LOOKUP_REFRESH = 7 * 86400
 
 
 def usb_scanner(path, events, stop):
@@ -177,6 +180,7 @@ class App:
         self.pool = ThreadPoolExecutor(max_workers=1)
         self.pending = set()
         self.lookup_attempts = {}
+        self.next_lookup = self.since
         self.screen, self.page = 'home', 0
         self.actions = None
         self.filter_category, self.scan_category = None, store.default_category()
@@ -242,16 +246,41 @@ class App:
             return True
         return False
 
-    def queue_lookup(self, ean, scanned=False):
-        if not valid_ean(ean) or ean in self.pending or (not scanned and self.pending):
-            return
-        if self.store.product(ean).get('source') and self.images.cached(ean):
-            return
+    def lookup_complete(self, ean):
+        return self.store.product(ean)['name'] != ean and self.images.cached(ean)
+
+    def refresh_stock(self):
         now = time.monotonic()
-        if len(self.pending) >= 8 or now - self.lookup_attempts.get(ean, -300) < 300:
+        if now < self.next_lookup or self.pending:
             return
+        self.next_lookup = now + LOOKUP_TICK
+        products = sorted(self.store.items(), key=lambda item: self.lookup_attempts.get(item[0], -1))
+        for ean, _ in products:
+            if not valid_ean(ean):
+                continue
+            last = self.lookup_attempts.get(ean)
+            if last is not None:
+                if now - last < LOOKUP_RETRY:
+                    continue
+                if now - last < LOOKUP_REFRESH and self.lookup_complete(ean):
+                    continue
+            if self.queue_lookup(ean, periodic=True):
+                break
+
+    def queue_lookup(self, ean, scanned=False, manual=False, periodic=False):
+        if not valid_ean(ean) or ean in self.pending:
+            return False
+        if self.pending and not (scanned or manual):
+            return False
+        if not (manual or periodic):
+            if self.lookup_complete(ean) or time.monotonic() - self.lookup_attempts.get(ean, -300) < 300:
+                return False
+        if len(self.pending) >= 8:
+            if manual:
+                raise ValueError('Produktsuche ausgelastet. Bitte gleich erneut versuchen.')
+            return False
         self.pending.add(ean)
-        future = self.pool.submit(self.images.lookup, ean)
+        future = self.pool.submit(self.images.lookup, ean, replace_image=manual)
 
         def done(task):
             try:
@@ -262,6 +291,7 @@ class App:
             self.events.put(('product', (ean, metadata)))
 
         future.add_done_callback(done)
+        return True
 
     def handle(self, kind, data):
         self.actions = None
@@ -273,6 +303,8 @@ class App:
             self.lookup_attempts[ean] = time.monotonic()
             if metadata:
                 self.store.save_metadata(ean, metadata)
+            else:
+                self.store.revision += 1
         elif kind == 'scan':
             code, started = data
             self.expire_scan()
@@ -504,6 +536,7 @@ def main():
         hardware.show(app.render())
         app.last_display_activity = time.monotonic()
         while not stop.is_set():
+            app.refresh_stock()
             dirty = app.expire_scan() or dirty
             if app.expire_display():
                 hardware.set_display_sleep(True)
@@ -556,4 +589,3 @@ def main():
 if __name__ == '__main__':
     logging.basicConfig(level=logging.INFO)
     main()
-
