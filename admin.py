@@ -18,6 +18,9 @@ import secrets
 import sqlite3
 import subprocess
 import time
+import zipfile
+import shutil
+from tempfile import TemporaryDirectory
 from tempfile import NamedTemporaryFile
 from urllib.parse import parse_qs, urlsplit
 
@@ -30,6 +33,9 @@ from store import Store, valid_ean
 
 PRODUCT = re.compile(r'/produkt/([0-9]{8,14})/([0-9]{1,19})(/loeschen|/bild)?')
 IMAGE_LIMIT = 4_000_000
+BACKUP_LIMIT = 32_000_000
+BACKUP_IMAGE = re.compile(r'[0-9]{8,14}(?:\.manual)?\.jpg')
+BACKUP_TABLES = ('categories', 'products', 'stock', 'settings')
 
 
 FIELDS = {
@@ -163,7 +169,7 @@ class Admin(BaseHTTPRequestHandler):
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>{title} · Barcode-Vorrat</title><link rel="stylesheet" href="/style.css"></head>
 <body><header><nav><strong>Barcode-Vorrat</strong><a href="/">Bestand</a>
-<a href="/geraet">Gerät</a></nav></header><main><h1>{title}</h1>{content}</main></body></html>""".encode())
+<a href="/geraet">Gerät</a><a href="/backup">Datensicherung</a></nav></header><main><h1>{title}</h1>{content}</main></body></html>""".encode())
 
     def stock(self, query, notice='', error=False):
         store = self.server.store
@@ -303,6 +309,125 @@ class Admin(BaseHTTPRequestHandler):
                                    f'name="best_before" value="{value}"></label><button>MHD speichern</button>')
         return f'<div class="lot editor"><h3>{label} · {amount} Stück</h3>{quantity}{expiry}</div>'
 
+    def backup_page(self, notice='', error=False):
+        self.page('Datensicherung', f"""{self.notice(notice, error)}
+<section><h2>Backup herunterladen</h2><p>Bestand, Produktdaten, Kategorien, MHD und Bilder als ZIP-Datei sichern.</p>
+<a class="button" href="/backup.zip">Backup herunterladen</a></section>
+<section><h2>Backup wiederherstellen</h2><p>Der aktuelle Bestand und alle Produktbilder werden ersetzt.
+Währenddessen bitte nicht scannen oder über Home Assistant buchen.</p>
+<form class="editor" method="post" action="/backup" enctype="multipart/form-data">
+{self.csrf}<input type="hidden" name="action" value="restore">
+<label>ZIP-Datei (max. 32 MB)<input type="file" name="photo" accept=".zip" required></label>
+<label><span><input type="checkbox" name="confirm" value="yes" required> Aktuelle Daten ersetzen</span></label>
+<button class="danger">Backup wiederherstellen</button></form></section>""", 400 if error else 200)
+
+    def download_backup(self):
+        try:
+            with TemporaryDirectory() as temp:
+                path = Path(temp) / 'inventory.sqlite3'
+                with closing(sqlite3.connect(path)) as target:
+                    self.server.store.db.backup(target)
+                output = io.BytesIO()
+                with zipfile.ZipFile(output, 'w', zipfile.ZIP_DEFLATED) as archive:
+                    archive.write(path, 'inventory.sqlite3')
+                    for image in sorted(self.server.image_root.iterdir()):
+                        if BACKUP_IMAGE.fullmatch(image.name) and image.is_file() and not image.is_symlink():
+                            archive.write(image, 'images/' + image.name)
+                        if output.tell() > BACKUP_LIMIT:
+                            raise ValueError('Backup überschreitet 32 MB.')
+                if output.tell() > BACKUP_LIMIT:
+                    raise ValueError('Backup überschreitet 32 MB.')
+                self.reply(200, output.getvalue(), 'application/zip',
+                           [('Content-Disposition', f'attachment; filename="vorrat-{date.today()}.zip"')])
+        except (OSError, sqlite3.Error, ValueError):
+            logging.exception('Backup fehlgeschlagen')
+            self.backup_page('Backup fehlgeschlagen oder größer als 32 MB.', True)
+
+    def restore_backup(self, form, upload):
+        if form.get('confirm') != ['yes'] or not upload:
+            self.backup_page('Bitte Wiederherstellung bestätigen.', True)
+            return
+        if any(not task.done() for task in self.server.lookups.values()):
+            self.backup_page('Bitte laufende Produktsuche abschließen lassen.', True)
+            return
+        db = self.server.store.db
+        root = self.server.image_root
+        try:
+            with TemporaryDirectory(dir=root.parent) as temp:
+                stage = Path(temp)
+                incoming = stage / 'images'
+                incoming.mkdir()
+                old = stage / 'old'
+                old.mkdir()
+                with zipfile.ZipFile(io.BytesIO(upload)) as archive:
+                    entries = archive.infolist()
+                    names = [entry.filename for entry in entries]
+                    if (len(names) != len(set(names)) or 'inventory.sqlite3' not in names
+                            or sum(e.file_size for e in entries) > 128_000_000 or len(entries) > 10000):
+                        raise ValueError('Ungültiges oder zu großes Backup.')
+                    for entry in entries:
+                        name = entry.filename
+                        if name == 'inventory.sqlite3':
+                            target = stage / name
+                        elif name.startswith('images/') and BACKUP_IMAGE.fullmatch(name[7:]):
+                            target = incoming / name[7:]
+                        else:
+                            raise ValueError('Unbekannter Archiveintrag.')
+                        with archive.open(entry) as source, target.open('wb') as dest:
+                            shutil.copyfileobj(source, dest)
+                        if target.parent == incoming:
+                            with Image.open(target) as image:
+                                if image.format != 'JPEG':
+                                    raise ValueError('Ungültiges Produktbild.')
+                                image.verify()
+                with closing(sqlite3.connect((stage / 'inventory.sqlite3').as_uri() + '?mode=ro', uri=True)) as source:
+                    source.execute('PRAGMA trusted_schema=OFF')
+                    if source.execute('PRAGMA integrity_check').fetchone()[0] != 'ok':
+                        raise ValueError('Beschädigte Datenbank.')
+                    for table in BACKUP_TABLES:
+                        if source.execute("SELECT type FROM sqlite_master WHERE name=?", (table,)).fetchone() != ('table',):
+                            raise ValueError('Inkompatible Datenbank.')
+                    columns = {'categories': 'id,name,normalized', 'products': 'ean,metadata,custom_name,shelf_life_days',
+                               'stock': 'ean,category_id,best_before,quantity', 'settings': 'key,value'}
+                    if not source.execute('SELECT 1 FROM categories WHERE id=1').fetchone():
+                        raise ValueError('Standardkategorie fehlt.')
+                    for ean, metadata in source.execute('SELECT ean,metadata FROM products'):
+                        if not valid_ean(ean) or not isinstance(json.loads(metadata), dict):
+                            raise ValueError('Ungültige Produktdaten.')
+                    for existing in root.iterdir():
+                        if BACKUP_IMAGE.fullmatch(existing.name) and existing.is_file():
+                            shutil.copy2(existing, old / existing.name)
+                    changed = []
+                    try:
+                        with db:
+                            db.execute('BEGIN IMMEDIATE')
+                            for table in reversed(BACKUP_TABLES):
+                                db.execute('DELETE FROM ' + table)
+                            for table in BACKUP_TABLES:
+                                cols = columns[table]
+                                db.executemany(f'INSERT INTO {table} ({cols}) VALUES ({",".join("?" for _ in cols.split(","))})',
+                                               source.execute(f'SELECT {cols} FROM {table}'))
+                            db.execute("INSERT OR REPLACE INTO settings VALUES ('web_image_revision', ?)", (time.time_ns(),))
+                            for name in set(p.name for p in old.iterdir()) | set(p.name for p in incoming.iterdir()):
+                                changed.append(name)
+                                if (incoming / name).exists():
+                                    (incoming / name).replace(root / name)
+                                else:
+                                    (root / name).unlink(missing_ok=True)
+                    except Exception:
+                        for name in changed:
+                            if (old / name).exists():
+                                (old / name).replace(root / name)
+                            else:
+                                (root / name).unlink(missing_ok=True)
+                        raise
+                self.server.lookups.clear()
+                self.server.store.revision += 1
+            self.backup_page('Backup wiederhergestellt.')
+        except (OSError, ValueError, TypeError, sqlite3.Error, zipfile.BadZipFile, RuntimeError, Image.DecompressionBombError):
+            logging.exception('Wiederherstellung fehlgeschlagen')
+            self.backup_page('Wiederherstellung fehlgeschlagen. Bitte Backup prüfen.', True)
+
     def do_GET(self):
         if not self.authorized():
             return
@@ -324,6 +449,10 @@ class Admin(BaseHTTPRequestHandler):
             else:
                 self.detail(ean, int(category), 'Änderung gespeichert.' if url.query == 'gespeichert=1' else '',
                             confirm=view == '/loeschen')
+        elif url.path == '/backup':
+            self.backup_page()
+        elif url.path == '/backup.zip':
+            self.download_backup()
         elif url.path == '/geraet':
             sent = 'Änderung gespeichert. Der Dienstneustart wurde angefordert.' if url.query == 'gesendet=1' else ''
             self.device(sent)
@@ -346,23 +475,27 @@ class Admin(BaseHTTPRequestHandler):
         try:
             content_type = self.headers.get_content_type()
             length = self.headers.get('Content-Length', '')
-            if not re.fullmatch(r'[0-9]{1,7}', length):
+            if not re.fullmatch(r'[0-9]{1,8}', length):
                 raise ValueError()
             size = int(length)
             if content_type == 'application/x-www-form-urlencoded' and size <= 8192:
                 form = parse_qs(self.rfile.read(size).decode(), max_num_fields=32)
+            elif content_type == 'multipart/form-data' and self.path == '/backup' and size <= BACKUP_LIMIT + 8192:
+                form, upload = self.read_upload(size, backup=True)
             elif (content_type == 'multipart/form-data' and size <= IMAGE_LIMIT + 8192
                   and PRODUCT.fullmatch(self.path)):
                 form, upload = self.read_upload(size)
             else:
                 raise ValueError()
         except (OSError, ValueError):
-            self.page('Ungültige Anfrage', '<p>Bilddateien dürfen bis zu 4 MB groß sein.</p>', 400)
+            self.page('Ungültige Anfrage', '<p>Bilddateien dürfen bis zu 4 MB, Backups bis zu 32 MB groß sein.</p>', 400)
             return
         if not secrets.compare_digest(form.get('csrf', [''])[0].encode(), self.server.csrf.encode()):
             self.page('Anfrage abgelehnt', '<p>Bitte die Seite neu laden.</p>', 403)
             return
-        if self.path == '/buchen':
+        if self.path == '/backup':
+            self.restore_backup(form, upload)
+        elif self.path == '/buchen':
             self.book(form)
         elif match := PRODUCT.fullmatch(self.path):
             ean, category, extra = match.groups()
@@ -375,22 +508,22 @@ class Admin(BaseHTTPRequestHandler):
         else:
             self.page('Seite nicht gefunden', '', 404)
 
-    def read_upload(self, size):
+    def read_upload(self, size, backup=False):
         boundary = self.headers.get_boundary()
         if not boundary or not re.fullmatch(r"[A-Za-z0-9'()+_,./:=?-]{1,70}", boundary):
             raise ValueError()
         message = BytesParser(policy=policy.default).parsebytes(
             f'Content-Type: multipart/form-data; boundary="{boundary}"\r\n\r\n'.encode() + self.rfile.read(size))
         parts = list(message.iter_parts())
-        if message.defects or len(parts) != 3:
+        if message.defects or len(parts) != (4 if backup else 3):
             raise ValueError()
         form, photo = {}, None
         for part in parts:
             name = part.get_param('name', header='content-disposition')
             data = part.get_payload(decode=True)
-            if name in ('csrf', 'action') and name not in form and isinstance(data, bytes) and len(data) <= 128:
+            if name in (('csrf', 'action', 'confirm') if backup else ('csrf', 'action')) and name not in form and isinstance(data, bytes) and len(data) <= 128:
                 form[name] = [data.decode()]
-            elif name == 'photo' and photo is None and isinstance(data, bytes) and 0 < len(data) <= IMAGE_LIMIT:
+            elif name == 'photo' and photo is None and isinstance(data, bytes) and 0 < len(data) <= (BACKUP_LIMIT if backup else IMAGE_LIMIT):
                 photo = data
             else:
                 raise ValueError()
