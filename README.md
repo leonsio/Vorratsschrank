@@ -63,6 +63,10 @@ einrichten.
 - **Gerät** zeigt den Status des Scanner-Dienstes und verwaltet UART, Display
   und Touch. Speichern übernimmt die Werte über einen Neustart des
   Scanner-Dienstes. Der separate Webdienst bleibt erreichbar.
+- **Logs** zeigt die letzten 100 Journal-Einträge des Scanner- und Webdienstes.
+  Dienst und Anzahl (1–500) sind wählbar; **Aktualisieren** lädt die neuesten
+  Einträge. Nur angemeldete Benutzer können die Ansicht öffnen. Der Webdienst
+  erhält hierfür über systemd die zusätzliche Gruppe `systemd-journal`.
 - Der Browser speichert Gerätewerte in `/var/lib/barcode-admin/settings.json`.
   Diese Werte haben Vorrang vor den gleichnamigen Feldern in
   `/etc/barcode-vorrat/config.json`. Für die ursprünglichen Werte den Inhalt
