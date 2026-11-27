@@ -59,7 +59,19 @@ class Images:
 
     def download(self, url, limit):
         deadline = time.monotonic() + 8
-        with self.session.get(url, timeout=(3, 4), stream=True) as response:
+        host = urlsplit(url).hostname or ''
+        # Use browser-compatible content negotiation for shop HTML only.
+        # Keep the application/contact User-Agent for Open Food Facts.
+        headers = {}
+        if host in ('www.idealo.de', 'www.amazon.de', 'www.kaufland.de', 'www.tavato.de'):
+            headers = {
+                'User-Agent': ('Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 '
+                               '(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36'),
+                'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+                'Accept-Language': 'de-DE,de;q=0.9,en;q=0.8',
+            }
+        with self.session.get(url, headers=headers, timeout=(3, 4), stream=True) as response:
+            logging.debug('HTTP %s: %s', response.status_code, url)
             response.raise_for_status()
             data = bytearray()
             for chunk in response.iter_content(16384):
