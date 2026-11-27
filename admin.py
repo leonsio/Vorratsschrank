@@ -36,6 +36,12 @@ IMAGE_LIMIT = 4_000_000
 BACKUP_LIMIT = 32_000_000
 BACKUP_IMAGE = re.compile(r'[0-9]{8,14}(?:\.manual)?\.jpg')
 BACKUP_TABLES = ('categories', 'products', 'stock', 'settings')
+LOG_DEFAULT = 100
+LOG_MAX = 500
+LOG_UNITS = {
+    'scanner': ('Scanner-Dienst', 'barcode-vorrat.service'),
+    'web': ('Webverwaltung', 'barcode-admin.service'),
+}
 
 
 FIELDS = {
@@ -91,6 +97,7 @@ dd{margin:0;overflow-wrap:anywhere}dt{font-weight:600}
 .editor{display:grid;gap:14px}.editor button{justify-self:start}
 .lot{padding:14px 0;border-top:1px solid #d9e4db}
 .lot h3{margin:0 0 8px;font-size:1rem}
+.log-output{max-height:65vh;overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere;background:#152c27;color:#f1faf4;padding:16px;border-radius:8px;font:13px/1.5 monospace}
 .danger{background:#962e25;border-color:#962e25}.danger-link{color:#962e25}
 @media(max-width:520px){nav,main{padding:16px}section{padding:16px}.product-meta{grid-template-columns:1fr;gap:4px}dd{margin-bottom:10px}}
 """
@@ -138,6 +145,22 @@ def service_status():
             'activating': 'Startet', 'deactivating': 'Wird beendet'}.get(state, 'Unbekannt')
 
 
+def read_logs(source, count):
+    units = [unit for _, unit in LOG_UNITS.values()] if source == 'all' else [LOG_UNITS[source][1]]
+    command = ['/usr/bin/journalctl', '--no-pager', '--quiet', '--output=short-iso',
+               '--reverse', '--lines', str(count)]
+    for unit in units:
+        command.extend(['--unit', unit])
+    try:
+        result = subprocess.run(command, capture_output=True, text=True,
+                                encoding='utf-8', errors='replace', timeout=3, check=False)
+    except (OSError, subprocess.TimeoutExpired):
+        return '', 'Dienstprotokoll konnte nicht gelesen werden.'
+    if result.returncode != 0:
+        return '', 'Dienstprotokoll nicht verfügbar. Journal-Berechtigungen prüfen.'
+    return result.stdout.strip(), ''
+
+
 class Admin(BaseHTTPRequestHandler):
     def setup(self):
         self.request.settimeout(5)
@@ -169,7 +192,7 @@ class Admin(BaseHTTPRequestHandler):
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>{title} · Barcode-Vorrat</title><link rel="stylesheet" href="/style.css"></head>
 <body><header><nav><strong>Barcode-Vorrat</strong><a href="/">Bestand</a>
-<a href="/geraet">Gerät</a><a href="/backup">Datensicherung</a></nav></header><main><h1>{title}</h1>{content}</main></body></html>""".encode())
+<a href="/geraet">Gerät</a><a href="/backup">Datensicherung</a><a href="/logs">Logs</a></nav></header><main><h1>{title}</h1>{content}</main></body></html>""".encode())
 
     def stock(self, query, notice='', error=False):
         store = self.server.store
@@ -226,6 +249,31 @@ class Admin(BaseHTTPRequestHandler):
 <p class="muted">Beim Speichern startet der Scanner-Dienst neu. Der Pi bleibt eingeschaltet.</p>
 <form method="post" action="/einstellungen">{self.csrf}<div class="grid">{fields}</div>
 <p><button>Einstellungen speichern</button></p></form></section>""", 400 if error else 200)
+
+    def logs(self, query):
+        raw_count = query.get('count', [str(LOG_DEFAULT)])[0]
+        try:
+            count = max(1, min(LOG_MAX, int(raw_count)))
+        except ValueError:
+            count = LOG_DEFAULT
+        source = query.get('source', ['all'])[0]
+        if source not in ('all', *LOG_UNITS):
+            source = 'all'
+        options = ''.join(
+            f'<option value="{key}"{" selected" if source == key else ""}>{escape(label)}</option>'
+            for key, label in [('all', 'Alle Dienste')] +
+                              [(key, label) for key, (label, _) in LOG_UNITS.items()]
+        )
+        output, error = read_logs(source, count)
+        message = self.notice(error, True)
+        if not output and not error:
+            message = self.notice('Keine Logeinträge vorhanden.', False)
+        self.page('Logs', f"""<section><form class="actions" method="get" action="/logs">
+<label>Dienst<select name="source">{options}</select></label>
+<label>Anzahl Einträge<input type="number" name="count" min="1" max="{LOG_MAX}" value="{count}" required></label>
+<button>Aktualisieren</button></form>
+<p class="muted">Neueste Einträge zuerst · maximal {LOG_MAX} Einträge</p>
+{message}<pre class="log-output">{escape(output)}</pre></section>""", 503 if error else 200)
 
     def product_form(self, action, fields, *, multipart=False):
         enctype = ' enctype="multipart/form-data"' if multipart else ''
@@ -463,6 +511,8 @@ Währenddessen bitte nicht scannen oder über Home Assistant buchen.</p>
         elif url.path == '/geraet':
             sent = 'Änderung gespeichert. Der Dienstneustart wurde angefordert.' if url.query == 'gesendet=1' else ''
             self.device(sent)
+        elif url.path == '/logs':
+            self.logs(parse_qs(url.query))
         elif url.path == '/style.css':
             self.reply(200, STYLE.encode(), 'text/css; charset=utf-8')
         elif url.path == '/bestand.csv':
