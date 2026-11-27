@@ -125,11 +125,11 @@ class InventoryUpgradeTests(unittest.TestCase):
         images = Images(self.path / 'images')
         response = Mock(status_code=200)
         response.json.return_value = {'product': {'product_name_de': 'Penne', 'shelf_life_days': 365}}
-        with patch.object(images.session, 'get', return_value=response), patch.object(images, 'shop_lookup', return_value={}) as shop:
+        with patch.object(images.session, 'get', return_value=response), patch.object(images, 'shop_lookup', return_value=({}, False)) as shop:
             data = images.lookup(EAN)
             self.assertEqual((data['name'], data['source'], data['shelf_life_days']),
                              ('Penne', 'Open Food Facts', 365))
-            shop.assert_called_once_with(EAN)
+            shop.assert_called_once_with(EAN, False)
         response.status_code = 404
         response.json.return_value = {}
         page = ('<script type="application/ld+json">'
@@ -142,9 +142,9 @@ class InventoryUpgradeTests(unittest.TestCase):
 
     def test_cached_shop_image_is_not_replaced_by_food_facts(self):
         images = Images(self.path / 'images')
-        def shop(ean):
+        def shop(ean, replace_image=False):
             (images.root / (ean + '.jpg')).write_bytes(b'shop image')
-            return {'name': 'Penne'}
+            return {'name': 'Penne', 'image_source': 'idealo'}, True
         response = Mock(status_code=200)
         response.json.return_value = {'product': {'image_front_url': 'https://example.org/photo.jpg'}}
         with patch.object(images, 'shop_lookup', side_effect=shop), patch.object(

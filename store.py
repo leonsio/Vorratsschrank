@@ -186,7 +186,12 @@ class Store:
         with self.db:
             self.db.execute('BEGIN IMMEDIATE')
             row = self.db.execute('SELECT metadata FROM products WHERE ean=?', (ean,)).fetchone()
-            metadata = {**(json.loads(row['metadata']) if row else {}), **metadata}
+            previous = json.loads(row['metadata']) if row else {}
+            # A partial response must not relabel an already known product name.
+            if previous.get('name') and not metadata.get('name'):
+                metadata = {k: v for k, v in metadata.items()
+                            if k not in ('source', 'source_url', 'name_source', 'name_source_url')}
+            metadata = {**previous, **metadata}
             self.db.execute('INSERT INTO products(ean, metadata) VALUES (?, ?) ON CONFLICT(ean) '
                             'DO UPDATE SET metadata=excluded.metadata', (ean, json.dumps(metadata)))
         self.revision += 1

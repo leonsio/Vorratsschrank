@@ -258,9 +258,16 @@ class Admin(BaseHTTPRequestHandler):
         image = product_image(self.server.image_root, ean)
         photo = (f'<img class="photo" src="{self.product_url}/bild" alt="Produktbild">'
                  if image.is_file() else '')
+        if image.name.endswith('.manual.jpg') and image.is_file():
+            item.update(image_source='Manuell', image_source_url='', image_url='')
+        elif image.is_file() and not item.get('image_source'):
+            item['image_source'] = 'Unbekannt (Altbestand)'
         info = ''.join(f'<dt>{label}</dt><dd>{escape(str(item[key]))}</dd>' for key, label in (
             ('brand', 'Marke'), ('package_size', 'Packung'), ('nutriscore', 'Nutri-Score'),
-            ('product_categories', 'Produktgruppen'), ('ingredients', 'Zutaten'), ('source', 'Quelle'),
+            ('product_categories', 'Produktgruppen'), ('ingredients', 'Zutaten'),
+            ('name_source', 'Namensquelle'), ('source_url', 'Produktseite'),
+            ('food_source', 'Lebensmitteldaten'), ('image_source', 'Bildquelle'),
+            ('image_source_url', 'Bild-Produktseite'), ('image_url', 'Bild-URL'),
         ) if item.get(key))
         target_options = ''.join(f'<option value="{c["id"]}">{escape(c["name"])}</option>'
                                  for c in categories if c['id'] != category)

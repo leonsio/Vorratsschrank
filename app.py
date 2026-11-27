@@ -300,7 +300,7 @@ class App:
                 raise ValueError('Produktsuche ausgelastet. Bitte gleich erneut versuchen.')
             return False
         self.pending[ean] = manual
-        future = self.pool.submit(self.images.lookup, ean, replace_image=manual)
+        future = self.pool.submit(self.images.lookup, ean, replace_image=manual or periodic)
 
         def done(task):
             try:

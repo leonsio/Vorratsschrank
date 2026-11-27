@@ -1,0 +1,128 @@
+import io
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import Mock, patch
+
+import requests
+from bs4 import BeautifulSoup
+from PIL import Image
+
+from images import Images
+from store import Store
+
+EAN = '8801047221432'
+WRONG = '4006381333931'
+PHOTO = 'https://example.org/nori.jpg'
+
+
+def html(value):
+    return BeautifulSoup(value, 'html.parser')
+
+
+def jpeg():
+    buffer = io.BytesIO()
+    Image.new('RGB', (40, 40), 'green').save(buffer, 'JPEG')
+    return buffer.getvalue()
+
+
+class ProductLookupTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.images = Images(Path(tmp.name) / 'images')
+        self.image = self.images.root / (EAN + '.jpg')
+
+    def food(self, **product):
+        response = Mock(status_code=200)
+        response.json.return_value = {'product': {'code': EAN, **product}}
+        return patch.object(self.images.session, 'get', return_value=response)
+
+    def test_kaufland_detail_html_and_source_separation(self):
+        def page(url):
+            if '/s/?search_value=' in url:
+                return html('<a href="/product/377633464/">Nori</a>')
+            if '/product/377633464/' in url:
+                return html('<h1>Gerösteter Nori Snack 3,5g</h1>'
+                            '<dl><dt>EAN</dt><dd>' + EAN + '</dd></dl>'
+                            '<meta property="og:image" content="' + PHOTO + '">')
+            return html('<input value="' + EAN + '"><h1>Falsches Produkt</h1>')
+
+        with patch.object(self.images, 'page', side_effect=page), \
+                patch.object(self.images, 'download', return_value=jpeg()), \
+                self.food(product_name_de='Anderer Name', quantity='3.5 g',
+                          ingredients_text_de='Seetang, Salz', image_front_url='https://example.org/wrong.jpg'):
+            result = self.images.lookup(EAN, replace_image=True)
+        self.assertEqual(result['name'], 'Gerösteter Nori Snack 3,5g')
+        self.assertEqual(result['name_source'], 'Kaufland')
+        self.assertEqual(result['image_source'], 'Kaufland')
+        self.assertEqual(result['image_url'], PHOTO)
+        self.assertEqual(result['food_source'], 'Open Food Facts')
+        self.assertEqual(result['ingredients'], 'Seetang, Salz')
+        self.assertTrue(self.image.is_file())
+
+    def test_wrong_code_and_echoed_query_are_rejected(self):
+        page = html('<input value="' + EAN + '"><h1>Falsches Produkt</h1>'
+                    '<meta property="og:image" content="' + PHOTO + '">'
+                    '<dl><dt>EAN</dt><dd>' + WRONG + '</dd></dl>')
+        self.assertEqual(list(self.images.verified_products(page, EAN, detail=True)), [])
+        page = html('<h1>Falsches Produkt</h1><input value="' + EAN + '">')
+        self.assertEqual(list(self.images.verified_products(page, EAN, detail=True)), [])
+
+    def test_verified_search_card(self):
+        page = html('<div data-ean="' + EAN + '"><h2>Nori</h2>'
+                    '<img src="' + PHOTO + '"></div>')
+        self.assertEqual(list(self.images.verified_products(page, EAN))[0]['name'], 'Nori')
+
+    def test_cached_image_does_not_skip_name_lookup(self):
+        self.image.write_bytes(b'old')
+        with patch.object(self.images, 'shop_lookup', return_value=(
+                {'name': 'Nori', 'name_source': 'Amazon'}, False)) as shop, self.food(quantity='3.5 g'):
+            result = self.images.lookup(EAN)
+        shop.assert_called_once_with(EAN, False)
+        self.assertEqual(result['name'], 'Nori')
+        self.assertEqual(self.image.read_bytes(), b'old')
+        self.assertNotIn('image_source', result)
+
+    def test_failed_refresh_keeps_old_image_and_provenance(self):
+        self.image.write_bytes(b'old')
+        with patch.object(self.images, 'page', return_value=html('')), \
+                patch.object(self.images, 'download', side_effect=requests.ConnectionError), \
+                self.food(product_name='Nori', image_front_url=PHOTO):
+            result = self.images.lookup(EAN, replace_image=True)
+        self.assertEqual(self.image.read_bytes(), b'old')
+        self.assertNotIn('image_source', result)
+
+    def test_manual_image_is_never_replaced(self):
+        manual = self.images.root / (EAN + '.manual.jpg')
+        manual.write_bytes(b'own photo')
+        with patch.object(self.images, 'page', return_value=html('')), \
+                patch.object(self.images, 'download') as download, \
+                self.food(product_name_en='Seaweed', image_front_url=PHOTO):
+            result = self.images.lookup(EAN, replace_image=True)
+        download.assert_not_called()
+        self.assertEqual(result['name'], 'Seaweed')
+        self.assertEqual(result['image_source'], 'Manuell')
+        self.assertEqual(manual.read_bytes(), b'own photo')
+
+    def test_food_without_name_still_supplies_metadata(self):
+        with patch.object(self.images, 'shop_lookup', return_value=({}, False)), \
+                self.food(quantity='3.5 g', ingredients_text_de='Seetang'):
+            result = self.images.lookup(EAN)
+        self.assertEqual(result['package_size'], '3.5 g')
+        self.assertNotIn('name', result)
+
+    def test_partial_refresh_does_not_change_old_name_source(self):
+        store = Store(self.images.root.parent / 'test.sqlite3')
+        self.addCleanup(store.db.close)
+        store.save_metadata(EAN, {'name': 'Nori', 'name_source': 'Amazon', 'source': 'Amazon',
+                                  'image_source': 'Kaufland', 'image_url': PHOTO})
+        store.save_metadata(EAN, {'source': 'Open Food Facts', 'package_size': '3.5 g'})
+        data = store.product(EAN)
+        self.assertEqual(data['name_source'], 'Amazon')
+        self.assertEqual(data['source'], 'Amazon')
+        self.assertEqual(data['image_url'], PHOTO)
+
+
+if __name__ == '__main__':
+    unittest.main()
