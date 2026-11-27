@@ -1,4 +1,5 @@
 import io
+import json
 import tempfile
 import unittest
 from pathlib import Path
@@ -60,6 +61,33 @@ class ProductLookupTests(unittest.TestCase):
         self.assertEqual(result['food_source'], 'Open Food Facts')
         self.assertEqual(result['ingredients'], 'Seetang, Salz')
         self.assertTrue(self.image.is_file())
+
+    def test_shopify_uses_upc_and_checks_variant_barcode(self):
+        upc = '084909011725'
+
+        def download(url, limit):
+            if '/search/suggest.json?' in url:
+                products = ([{'handle': 'sesame'}] if 'q=0' + upc in url else [])
+                return json.dumps({'resources': {'results': {'products': products}}}).encode()
+            return json.dumps({'title': 'Weisse Sesamsamen 227 g', 'vendor': 'COCK',
+                               'variants': [{'barcode': '0' + upc}],
+                               'featured_image': PHOTO}).encode()
+
+        with patch.object(self.images, 'download', side_effect=download):
+            matches = list(self.images.shopify_products('https://example.org', upc))
+        self.assertEqual(len(matches), 1)
+        self.assertEqual(matches[0][0]['name'], 'Weisse Sesamsamen 227 g')
+        self.assertEqual(matches[0][2], [PHOTO])
+
+    def test_shopify_rejects_unrelated_search_result(self):
+        def download(url, limit):
+            data = ({'resources': {'results': {'products': [{'handle': 'wrong'}]}}}
+                    if '/search/suggest.json?' in url else
+                    {'title': 'Unrelated', 'variants': [{'barcode': WRONG}], 'images': [PHOTO]})
+            return json.dumps(data).encode()
+
+        with patch.object(self.images, 'download', side_effect=download):
+            self.assertEqual(list(self.images.shopify_products('https://example.org', EAN)), [])
 
     def test_direct_tavato_fallback(self):
         def page(url):

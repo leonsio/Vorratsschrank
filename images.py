@@ -6,7 +6,7 @@ import re
 import time
 from pathlib import Path
 from tempfile import NamedTemporaryFile
-from urllib.parse import urljoin, urlsplit
+from urllib.parse import urlencode, urljoin, urlsplit
 
 import requests
 from bs4 import BeautifulSoup, FeatureNotFound
@@ -302,11 +302,28 @@ class Images:
             logging.info('EAN %s: %s Suche %s', ean, source, search_url)
             started = time.monotonic()
             try:
-                soup = self.page(search_url)
+                try:
+                    soup = self.page(search_url)
+                except requests.HTTPError as error:
+                    variants = self.search_codes(ean)
+                    if (source != 'Tavato' or len(variants) < 2 or error.response is None
+                            or error.response.status_code != 404):
+                        raise
+                    search_url = host + search + variants[1]
+                    logging.info('EAN %s: %s alternative GTIN %s', ean, source, search_url)
+                    soup = self.page(search_url)
                 direct = source == 'Tavato'
                 links = [] if direct else list(dict.fromkeys(
                     link for a in soup.select('a[href]')
                     if (link := self.shop_link(host, source, a['href']))))
+                if not direct and not links and len(self.search_codes(ean)) > 1 and time.monotonic() - started < 10:
+                    if not list(self.verified_products(soup, ean)):
+                        search_url = host + search + self.search_codes(ean)[1]
+                        logging.info('EAN %s: %s alternative GTIN %s', ean, source, search_url)
+                        soup = self.page(search_url)
+                        links = list(dict.fromkeys(
+                            link for a in soup.select('a[href]')
+                            if (link := self.shop_link(host, source, a['href']))))
                 logging.info('EAN %s: %s %d Produktlinks gefunden', ean, source, len(links))
                 for link, document in [(search_url, soup)] + [(link, None) for link in links[:2]]:
                     if time.monotonic() - started > 20:
@@ -349,7 +366,81 @@ class Images:
                 logging.info('EAN %s: %s-Suche nicht verfügbar: %s', ean, source, error)
             logging.info('EAN %s: %s beendet (%.1fs), kein vollständiger neuer Treffer',
                          ean, source, time.monotonic() - started)
+        # Use the documented, public storefront API instead of scraping more
+        # search-result pages when the big marketplaces cannot supply a photo.
+        for source, host in (
+            ('Kizuna', 'https://kizuna-trade.de'),
+            ('Kocket', 'https://kocket.de'),
+            ('Dae-Yang', 'https://dae-yang.online'),
+        ):
+            try:
+                for product, link, urls in self.shopify_products(host, ean):
+                    result = dict(name=product['name'], source=source, source_url=link,
+                                  name_source=source, name_source_url=link)
+                    if product.get('brand'):
+                        result['brand'] = product['brand']
+                    logging.info('EAN %s: %s API verifizierter Treffer %s (%s)',
+                                 ean, source, result['name'], link)
+                    if not fallback:
+                        fallback = result
+                    if not need_image:
+                        return fallback, False
+                    image_url = self.cache_image(ean, urls, replace_image)
+                    if image_url:
+                        return {**result, **fallback,
+                                **self.image_metadata(source, link, image_url)}, True
+                logging.info('EAN %s: %s API kein weiterer vollständiger Treffer', ean, source)
+            except (requests.RequestException, ValueError, TypeError, AttributeError) as error:
+                logging.info('EAN %s: %s API nicht verfügbar: %s', ean, source, error)
         return fallback, False
+
+    @staticmethod
+    def search_codes(ean):
+        codes = [ean]
+        if len(ean) == 12:
+            codes.append('0' + ean)
+        elif len(ean) == 13 and ean.startswith('0'):
+            codes.append(ean[1:])
+        return codes
+
+    def shopify_products(self, host, ean):
+        """Search public Shopify Ajax API and verify the actual variant barcode."""
+        seen = set()
+        for code in self.search_codes(ean):
+            query = urlencode({
+                'q': code,
+                'resources[type]': 'product',
+                'resources[limit]': '3',
+                'resources[options][unavailable_products]': 'show',
+            })
+            url = host + '/search/suggest.json?' + query
+            logging.info('EAN %s: Shopify-Suche %s (%s)', ean, host, code)
+            data = json.loads(self.download(url, 800_000))
+            for item in data.get('resources', {}).get('results', {}).get('products', [])[:3]:
+                handle = item.get('handle')
+                if not isinstance(handle, str) or not re.fullmatch(r'[a-zA-Z0-9_-]+', handle):
+                    continue
+                if handle in seen:
+                    continue
+                seen.add(handle)
+                link = host + '/products/' + handle
+                product = json.loads(self.download(link + '.js', 1_500_000))
+                name = self.name_value(product.get('title'))
+                if not name:
+                    continue
+                variants = product.get('variants') or []
+                for variant in variants:
+                    if not self.code_matches(variant.get('barcode'), ean):
+                        continue
+                    image = variant.get('featured_image') or ''
+                    if isinstance(image, dict):
+                        image = image.get('src') or image.get('url') or ''
+                    # Don't choose another variant's photo by default.
+                    urls = [image] if image else (
+                        [product.get('featured_image')] + (product.get('images') or [])
+                        if len(variants) == 1 else [])
+                    urls = [urljoin(link, u) for u in urls[:5] if isinstance(u, str) and u]
+                    yield dict(name=name, brand=text_value(product.get('vendor'))), link, urls
 
     def page(self, url):
         data = self.download(url, 3_000_000)

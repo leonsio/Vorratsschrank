@@ -194,7 +194,7 @@ class Store:
                 for key in ('name', 'source', 'source_url', 'name_source', 'name_source_url'):
                     previous.pop(key, None)
             if previous.get('name') and (not metadata.get('name') or (
-                    previous.get('name_source') in ('idealo', 'Amazon', 'Kaufland', 'Tavato')
+                    previous.get('name_source') in ('idealo', 'Amazon', 'Kaufland', 'Tavato', 'Kizuna', 'Kocket', 'Dae-Yang')
                     and metadata.get('name_source') == 'Open Food Facts')):
                 metadata = {k: v for k, v in metadata.items()
                             if k not in ('name', 'source', 'source_url', 'name_source', 'name_source_url')}
