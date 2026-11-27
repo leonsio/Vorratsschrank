@@ -2,7 +2,6 @@
 import argparse
 import base64
 import csv
-from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from datetime import date
 from email import policy
@@ -332,11 +331,8 @@ class Admin(BaseHTTPRequestHandler):
         upload = self.product_form('image', '<label>Bilddatei<input type="file" name="photo" '
                                    'accept="image/jpeg,image/png,image/webp" required></label><button>Bild hochladen</button>',
                                    multipart=True)
-        future = self.server.lookups.get(ean)
-        if future:
-            lookup_status = future.result() if future.done() else 'Produktsuche läuft …'
-        else:
-            lookup_status = ''
+        lookup_status = store.lookup_state(ean)
+        lookup_pending = store.lookup_queued(ean)
         refresh = self.product_form('refresh', '<button>Produktdaten aktualisieren</button>')
         self.page(item['name'], f"""{self.notice(notice, error)}
 <p><a href="/">← Zum Bestand</a></p>
@@ -346,7 +342,7 @@ class Admin(BaseHTTPRequestHandler):
 <div class="editor">{move}<a class="danger-link" href="{self.product_url}/loeschen">Bestand löschen</a></div></section>
 <section><h2>Produktdaten</h2><dl class="product-meta">{info}</dl><div class="editor">{rename}{shelf}{refresh}</div>
 <p class="muted" role="status">{escape(lookup_status)}</p>
-{f'<a href="{self.product_url}">Status aktualisieren</a>' if future and not future.done() else ''}</section>
+{f'<a href="{self.product_url}">Status aktualisieren</a>' if lookup_pending else ''}</section>
 </div>
 <section><h2>Produktbild</h2><p class="muted">JPEG, PNG oder WebP bis 4 MB. Eigene Bilder bleiben bei der Online-Suche erhalten.</p>{upload}</section>
 """, 400 if error else 200)
@@ -402,7 +398,7 @@ Währenddessen bitte nicht scannen oder über Home Assistant buchen.</p>
         if form.get('confirm') != ['yes'] or not upload:
             self.backup_page('Bitte Wiederherstellung bestätigen.', True)
             return
-        if any(not task.done() for task in self.server.lookups.values()):
+        if self.server.store.lookup_running():
             self.backup_page('Bitte laufende Produktsuche abschließen lassen.', True)
             return
         db = self.server.store.db
@@ -456,6 +452,10 @@ Währenddessen bitte nicht scannen oder über Home Assistant buchen.</p>
                     try:
                         with db:
                             db.execute('BEGIN IMMEDIATE')
+                            if db.execute('SELECT 1 FROM lookup_queue WHERE running=1 LIMIT 1').fetchone():
+                                raise ValueError('Produktsuche läuft.')
+                            db.execute('DELETE FROM lookup_queue')
+                            db.execute('DELETE FROM lookup_history')
                             for table in reversed(BACKUP_TABLES):
                                 db.execute('DELETE FROM ' + table)
                             for table in BACKUP_TABLES:
@@ -476,7 +476,6 @@ Währenddessen bitte nicht scannen oder über Home Assistant buchen.</p>
                             else:
                                 (root / name).unlink(missing_ok=True)
                         raise
-                self.server.lookups.clear()
                 self.server.store.revision += 1
             self.backup_page('Backup wiederhergestellt.')
         except (OSError, ValueError, TypeError, sqlite3.Error, zipfile.BadZipFile, RuntimeError, Image.DecompressionBombError):
@@ -619,7 +618,7 @@ Währenddessen bitte nicht scannen oder über Home Assistant buchen.</p>
                 if action == 'move':
                     target = int(field('target'))
                     payload['target_category_id'] = target
-                apply_inventory_action(store, defer_lookup, payload)
+                apply_inventory_action(store, self.defer_lookup, payload)
             else:
                 raise ValueError('Unbekannte Aktion.')
         except (ValueError, OverflowError) as exc:
@@ -632,16 +631,10 @@ Währenddessen bitte nicht scannen oder über Home Assistant buchen.</p>
         self.reply(303, headers=[('Location', location)])
 
     def start_lookup(self, ean):
-        server = self.server
-        pending = server.lookups
-        if ean in pending and not pending[ean].done():
-            return
-        if sum(not task.done() for task in pending.values()) >= 8:
-            raise ValueError('Produktsuche ausgelastet. Bitte gleich erneut versuchen.')
-        if len(pending) >= 64:
-            pending.pop(next(code for code, task in pending.items() if task.done()))
-        pending[ean] = server.pool.submit(refresh_product, server.db_path, server.image_root,
-                                          load_config(server.config_path), ean)
+        self.server.store.request_lookup(ean, 3)
+
+    def defer_lookup(self, ean, *, scanned=False):
+        return self.server.store.request_lookup(ean, 1)
 
     def book(self, form):
         try:
@@ -656,7 +649,7 @@ Währenddessen bitte nicht scannen oder über Home Assistant buchen.</p>
             }
             if payload['action'] not in ('in', 'out'):
                 raise ValueError('Ungültige Buchungsaktion.')
-            result = apply_inventory_action(self.server.store, defer_lookup, payload)
+            result = apply_inventory_action(self.server.store, self.defer_lookup, payload)
         except ValueError as exc:
             self.stock('', str(exc), True)
             return
@@ -686,29 +679,6 @@ Währenddessen bitte nicht scannen oder über Home Assistant buchen.</p>
         self.reply(303, headers=[('Location', '/geraet?gesendet=1')])
 
 
-def defer_lookup(ean, *, scanned=False):
-    # The scanner app discovers new products through its periodic stock lookup.
-    return False
-
-
-def refresh_product(db_path, image_root, config, ean):
-    try:
-        images = Images(image_root, config.get('lookup_contact', ''), config.get('shop_lookup', True))
-        with closing(images.session):
-            metadata = images.lookup(ean, replace_image=True)
-        store = Store(db_path)
-        with closing(store.db):
-            if metadata:
-                store.save_metadata(ean, metadata)
-            store.save_setting('web_image_revision', time.time_ns())
-        if metadata or product_image(image_root, ean).is_file():
-            return 'Produktsuche abgeschlossen.'
-        return 'Keine Produktdaten oder Bilder gefunden.'
-    except Exception:
-        logging.exception('Web-Produktsuche fehlgeschlagen')
-        return 'Produktsuche fehlgeschlagen. Bitte erneut versuchen.'
-
-
 def main():
     logging.basicConfig(level=logging.INFO)
     parser = argparse.ArgumentParser()
@@ -724,9 +694,7 @@ def main():
         parser.error('Das Admin-Passwort muss mindestens 16 Zeichen haben.')
     data = Path(config.get('data_dir', '/var/lib/barcode-vorrat'))
     data.mkdir(parents=True, exist_ok=True)
-    with HTTPServer((args.host, args.port), Admin) as server, ThreadPoolExecutor(max_workers=1) as pool:
-        server.pool = pool
-        server.lookups = {}
+    with HTTPServer((args.host, args.port), Admin) as server:
         server.image_root = data / 'images'
         server.image_root.mkdir(exist_ok=True)
         server.db_path = data / 'inventory.sqlite3'

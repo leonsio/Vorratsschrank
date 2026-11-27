@@ -7,13 +7,13 @@ import signal
 import threading
 import time
 from collections import deque
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import CancelledError, ThreadPoolExecutor
 from pathlib import Path
 from datetime import date
 from screens import Screen
 from admin import load_config
 from store import Store, valid_ean
-from images import Images
+from images import Images, LookupCancelled
 from interfaces import Interfaces
 from inventory_api import apply_inventory_action
 from uart import decode_scan, uart_scanner
@@ -23,7 +23,8 @@ IDLE_TIMEOUT = 60
 RETRIGGER_DELAY = 0.75
 LOOKUP_TICK = 30
 LOOKUP_RETRY = 3600
-LOOKUP_REFRESH = 7 * 86400
+LOOKUP_REFRESH = 30 * 86400
+LOOKUP_FALLBACK_REFRESH = 86400
 
 
 def usb_scanner(path, events, stop):
@@ -180,9 +181,9 @@ class App:
         self.status = 'Scanner verbinden …'
         self.pool = ThreadPoolExecutor(max_workers=1)
         self.pending = {}
-        self.refresh_after_lookup = set()
-        self.lookup_attempts = {}
         self.next_lookup = self.since
+        self.next_queue_poll = self.since
+        self.store.reset_lookup_queue()
         self.index_queue = deque()
         self.indexing_product = None
         self.index_total = None
@@ -265,74 +266,88 @@ class App:
     def refresh_stock(self):
         if self.pending:
             return
-        if self.index_queue:
-            ean = self.index_queue.popleft()
-            if self.queue_lookup(ean, manual=True):
-                self.indexing_product = ean
-            return
         now = time.monotonic()
-        if now < self.next_lookup:
+        if now < self.next_queue_poll:
             return
-        self.next_lookup = now + LOOKUP_TICK
-        products = sorted(self.store.items(), key=lambda item: self.lookup_attempts.get(item[0], -1))
-        for ean, _ in products:
-            if not valid_ean(ean):
-                continue
-            last = self.lookup_attempts.get(ean)
-            if last is not None:
-                if now - last < LOOKUP_RETRY:
+        self.next_queue_poll = now + .5
+        # Always claim existing requests before producing automatic work.
+        job = self.store.claim_lookup()
+        if job is None and self.index_queue:
+            ean = self.index_queue.popleft()
+            if self.queue_lookup(ean, manual=True, bulk=True):
+                self.indexing_product = ean
+            job = self.store.claim_lookup()
+        if job is None and now >= self.next_lookup:
+            self.next_lookup = now + LOOKUP_TICK
+            history = self.store.lookup_history()
+            wall_now = time.time()
+            products = sorted(self.store.items(), key=lambda item: history.get(item[0], -1))
+            for ean, _ in products:
+                if not valid_ean(ean):
                     continue
-                if now - last < LOOKUP_REFRESH and self.lookup_complete(ean):
+                last = history.get(ean)
+                item = self.store.product(ean)
+                interval = LOOKUP_RETRY
+                if self.lookup_complete(ean):
+                    interval = (LOOKUP_REFRESH if item.get('name_source') not in (None, 'Open Food Facts')
+                                and item.get('image_source') not in (None, 'Open Food Facts')
+                                else LOOKUP_FALLBACK_REFRESH)
+                if last is not None and wall_now - last < interval:
                     continue
-            if self.queue_lookup(ean, periodic=True):
-                break
+                if self.queue_lookup(ean, periodic=True):
+                    break
+            job = self.store.claim_lookup()
+        if job:
+            self.run_lookup(job)
 
-    def queue_lookup(self, ean, scanned=False, manual=False, periodic=False):
-        if not valid_ean(ean) or ean in self.pending:
-            return False
-        if (self.pending or self.index_queue) and not (scanned or manual):
+    def queue_lookup(self, ean, scanned=False, manual=False, periodic=False, bulk=False):
+        if not valid_ean(ean):
             return False
         if not (manual or periodic):
-            if self.lookup_complete(ean) or time.monotonic() - self.lookup_attempts.get(ean, -300) < 300:
+            last = self.store.lookup_history().get(ean)
+            if self.lookup_complete(ean) or (last is not None and time.time() - last < 300):
                 return False
-        if len(self.pending) >= 8:
-            if manual:
-                raise ValueError('Produktsuche ausgelastet. Bitte gleich erneut versuchen.')
-            return False
-        self.pending[ean] = manual
-        future = self.pool.submit(self.images.lookup, ean, replace_image=manual or periodic)
+        priority = 2 if bulk else 3 if manual else 1 if scanned else 0
+        return self.store.request_lookup(ean, priority)
+
+    def run_lookup(self, job):
+        ean = job['ean']
+        self.pending[ean] = job
+        item = self.store.product(ean)
+        keep_shop_image = item.get('image_source') not in (None, '', 'Open Food Facts', 'Unbekannt (Altbestand)')
+        future = self.pool.submit(self.images.lookup, ean, replace_image=job['priority'] != 1,
+                                  preserve_shop_image=keep_shop_image)
 
         def done(task):
             try:
                 metadata = task.result()
+                status = 'Produktsuche abgeschlossen.' if metadata else 'Keine neuen Produktdaten gefunden.'
+            except (CancelledError, LookupCancelled):
+                return  # The persistent job will be retried after restart.
             except Exception:
                 logging.exception('Produktsuche fehlgeschlagen')
-                metadata = {}
-            self.events.put(('product', (ean, metadata)))
+                metadata, status = {}, 'Produktsuche fehlgeschlagen.'
+            self.events.put(('product', (ean, metadata, status)))
 
         future.add_done_callback(done)
-        return True
 
     def handle(self, kind, data):
         self.actions = None
         if kind == 'status':
             self.status = data
         elif kind == 'product':
-            ean, metadata = data
-            self.pending.pop(ean, None)
+            ean, metadata, status = data
+            job = self.pending.pop(ean, None)
             if ean == self.indexing_product:
                 self.indexing_product = None
-            self.lookup_attempts[ean] = time.monotonic()
             if metadata:
                 self.store.save_metadata(ean, metadata)
             else:
                 self.store.revision += 1
-            if ean in self.refresh_after_lookup:
-                self.refresh_after_lookup.remove(ean)
-                self.queue_lookup(ean, manual=True)
-            elif self.screen == 'detail' and ean == self.selected[0]:
-                if self.detail_lookup_message == 'Produktsuche läuft …':
-                    self.detail_lookup_message = 'Suche abgeschlossen'
+            if job:
+                self.store.finish_lookup(ean, job['requested'], status)
+            if self.screen == 'detail' and ean == self.selected[0]:
+                self.detail_lookup_message = self.store.lookup_state(ean)
         elif kind == 'scan':
             code, started = data
             self.expire_scan()
@@ -398,11 +413,8 @@ class App:
             self.detail_lookup_message = 'Ungültige EAN'
             return
         try:
-            if ean in self.pending and not self.pending[ean]:
-                self.refresh_after_lookup.add(ean)
-            else:
-                self.queue_lookup(ean, manual=True)
-            self.detail_lookup_message = 'Produktsuche läuft …'
+            self.queue_lookup(ean, manual=True)
+            self.detail_lookup_message = 'Produktsuche in Warteschlange …'
         except ValueError:
             self.detail_lookup_message = 'Suche ausgelastet. Erneut versuchen.'
 
@@ -553,7 +565,8 @@ def main():
     root.mkdir(parents=True, exist_ok=True)
     events, stop = queue.Queue(), threading.Event()
     app = App(Store(root/'inventory.sqlite3'),
-              Images(root/'images', config.get('lookup_contact', ''), config.get('shop_lookup', True)), events)
+              Images(root/'images', config.get('lookup_contact', ''), config.get('shop_lookup', True),
+                     throttle=True, stop=stop), events)
     if args.preview:
         app.render().save('preview.png')
         app.pool.shutdown()

@@ -1,6 +1,7 @@
 import json
 import re
 import sqlite3
+import time
 
 from images import valid_product_name
 from datetime import date
@@ -33,6 +34,13 @@ class Store:
                 PRIMARY KEY (ean, category_id, best_before)
             );
             CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value INTEGER NOT NULL);
+            CREATE TABLE IF NOT EXISTS lookup_queue (
+                ean TEXT PRIMARY KEY, priority INTEGER NOT NULL, requested INTEGER NOT NULL,
+                running INTEGER NOT NULL DEFAULT 0
+            );
+            CREATE TABLE IF NOT EXISTS lookup_history (
+                ean TEXT PRIMARY KEY, attempted REAL NOT NULL, status TEXT NOT NULL
+            );
         """)
         with self.db:
             self.db.execute("BEGIN IMMEDIATE")
@@ -41,6 +49,59 @@ class Store:
                 self.db.execute('INSERT INTO stock(ean, category_id, quantity) SELECT ean, 1, quantity FROM inventory')
                 self.db.execute('DROP TABLE inventory')
         self.revision = 0
+
+    def request_lookup(self, ean, priority):
+        if not valid_ean(ean):
+            return False
+        with self.db:
+            # One request per EAN; higher priority can promote a pending or active job.
+            self.db.execute("""
+                INSERT INTO lookup_queue(ean, priority, requested) VALUES (?, ?, ?)
+                ON CONFLICT(ean) DO UPDATE SET priority=excluded.priority, requested=excluded.requested
+                WHERE excluded.priority > lookup_queue.priority
+            """, (ean, priority, time.time_ns()))
+        return True
+
+    def reset_lookup_queue(self):
+        with self.db:
+            self.db.execute('UPDATE lookup_queue SET running=0 WHERE running=1')
+
+    def claim_lookup(self):
+        # Only the scanner service consumes the queue.
+        if not self.db.execute('SELECT 1 FROM lookup_queue WHERE running=0 LIMIT 1').fetchone():
+            return None
+        with self.db:
+            self.db.execute('BEGIN IMMEDIATE')
+            row = self.db.execute('SELECT * FROM lookup_queue WHERE running=0 '
+                                  'ORDER BY priority DESC, requested ASC LIMIT 1').fetchone()
+            if row:
+                self.db.execute('UPDATE lookup_queue SET running=1 WHERE ean=?', (row['ean'],))
+        return dict(row) if row else None
+
+    def finish_lookup(self, ean, requested, status):
+        with self.db:
+            self.db.execute('BEGIN IMMEDIATE')
+            self.db.execute('INSERT OR REPLACE INTO lookup_history VALUES (?, ?, ?)',
+                            (ean, time.time(), status))
+            self.db.execute('DELETE FROM lookup_queue WHERE ean=? AND requested=?', (ean, requested))
+            # A higher-priority request arrived while an earlier job was running.
+            self.db.execute('UPDATE lookup_queue SET running=0 WHERE ean=?', (ean,))
+
+    def lookup_state(self, ean):
+        row = self.db.execute('SELECT running FROM lookup_queue WHERE ean=?', (ean,)).fetchone()
+        if row:
+            return 'Produktsuche läuft …' if row[0] else 'Produktsuche in Warteschlange …'
+        row = self.db.execute('SELECT status FROM lookup_history WHERE ean=?', (ean,)).fetchone()
+        return row[0] if row else ''
+
+    def lookup_queued(self, ean):
+        return bool(self.db.execute('SELECT 1 FROM lookup_queue WHERE ean=?', (ean,)).fetchone())
+
+    def lookup_running(self):
+        return bool(self.db.execute('SELECT 1 FROM lookup_queue WHERE running=1 LIMIT 1').fetchone())
+
+    def lookup_history(self):
+        return dict(self.db.execute('SELECT ean, attempted FROM lookup_history'))
 
     def data_version(self):
         return self.db.execute("PRAGMA data_version").fetchone()[0]

@@ -3,6 +3,9 @@ import io
 import json
 import logging
 import re
+import sqlite3
+from contextlib import closing
+from email.utils import parsedate_to_datetime
 import time
 from pathlib import Path
 from tempfile import NamedTemporaryFile
@@ -48,17 +51,90 @@ def save_jpeg(data, target, formats=None):
                 path.unlink(missing_ok=True)
 
 
+class LookupCancelled(RuntimeError):
+    pass
+
+
+class ProviderPaused(requests.RequestException):
+    pass
+
+
 class Images:
-    def __init__(self, directory, contact='', shops=True):
+    def __init__(self, directory, contact='', shops=True, *, throttle=False, stop=None):
         self.root = Path(directory)
         self.root.mkdir(parents=True, exist_ok=True)
         self.shops = shops
+        self.stop = stop
+        self.throttle = throttle
+        self.rate_db = self.root.parent / 'lookup-rate.sqlite3'
+        if throttle:
+            with closing(sqlite3.connect(self.rate_db)) as db, db:
+                db.execute('CREATE TABLE IF NOT EXISTS providers (host TEXT PRIMARY KEY, next_request REAL NOT NULL, paused_until REAL NOT NULL)')
         self.session = requests.Session()
         self.session.headers['User-Agent'] = (
             f'BarcodeVorrat/2.0 ({contact or "private Raspberry Pi inventory"})')
 
+    def check_stop(self):
+        if self.stop is not None and self.stop.is_set():
+            raise LookupCancelled()
+
+    @staticmethod
+    def provider(url):
+        host = (urlsplit(url).hostname or '').lower()
+        if host.endswith('.media-amazon.com') or host.endswith('.ssl-images-amazon.com'):
+            return 'amazon.de'
+        if host.endswith('.openfoodfacts.org'):
+            return 'openfoodfacts.org'
+        if host.endswith('.idealo.com') or host.endswith('.idealo.de'):
+            return 'idealo.de'
+        return host.removeprefix('www.')
+
+    def before_request(self, host):
+        self.check_stop()
+        if not self.throttle:
+            return
+        while True:
+            with closing(sqlite3.connect(self.rate_db)) as db, db:
+                db.execute('BEGIN IMMEDIATE')
+                now = time.time()
+                row = db.execute('SELECT next_request, paused_until FROM providers WHERE host=?',
+                                 (host,)).fetchone() or (0, 0)
+                if row[1] > now:
+                    raise ProviderPaused(f'{host} pausiert, noch {int(row[1] - now)}s')
+                delay = row[0] - now
+                if delay <= 0:
+                    db.execute('INSERT OR REPLACE INTO providers VALUES (?, ?, ?)',
+                               (host, now + 5, row[1]))
+                    return
+            if self.stop is not None:
+                if self.stop.wait(delay):
+                    raise LookupCancelled()
+            else:
+                time.sleep(delay)
+
+    def request(self, url, **kwargs):
+        host = self.provider(url)
+        self.before_request(host)
+        response = self.session.get(url, **kwargs)
+        if self.throttle and response.status_code in (403, 429, 503):
+            now = time.time()
+            until = now + 900
+            retry = response.headers.get('Retry-After', '')
+            try:
+                until = max(until, now + int(retry))
+            except ValueError:
+                try:
+                    until = max(until, parsedate_to_datetime(retry).timestamp())
+                except (ValueError, TypeError, OverflowError):
+                    pass
+            with closing(sqlite3.connect(self.rate_db)) as db, db:
+                db.execute('UPDATE providers SET paused_until=MAX(paused_until, ?) WHERE host=?',
+                           (until, host))
+            logging.warning('Anbieter %s: HTTP %s, Pause bis %s', host, response.status_code,
+                            time.strftime('%H:%M:%S', time.localtime(until)))
+        return response
+
     def download(self, url, limit):
-        deadline = time.monotonic() + 8
         host = urlsplit(url).hostname or ''
         # Use browser-compatible content negotiation for shop HTML only.
         # Keep the application/contact User-Agent for Open Food Facts.
@@ -70,11 +146,13 @@ class Images:
                 'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
                 'Accept-Language': 'de-DE,de;q=0.9,en;q=0.8',
             }
-        with self.session.get(url, headers=headers, timeout=(3, 4), stream=True) as response:
+        with self.request(url, headers=headers, timeout=(3, 4), stream=True) as response:
+            deadline = time.monotonic() + 8
             logging.debug('HTTP %s: %s', response.status_code, url)
             response.raise_for_status()
             data = bytearray()
             for chunk in response.iter_content(16384):
+                self.check_stop()
                 if time.monotonic() > deadline:
                     raise requests.Timeout('Download-Zeitlimit erreicht')
                 data.extend(chunk)
@@ -105,10 +183,12 @@ class Images:
     def image_metadata(source, page, url):
         return dict(image_source=source, image_source_url=page, image_url=url)
 
-    def lookup(self, ean, replace_image=False):
+    def lookup(self, ean, replace_image=False, preserve_shop_image=False):
         logging.info('EAN %s: Produktsuche (Bild erneuern: %s)', ean, replace_image)
         shop, saved = self.shop_lookup(ean, replace_image) if self.shops else ({}, False)
-        food = self.food_lookup(ean, replace_image, allow_image=not saved)
+        self.check_stop()
+        food = self.food_lookup(ean, replace_image, allow_image=not saved and not (
+            preserve_shop_image and self.cached(ean)))
         result = {**food, **shop}
         if (self.root / (ean + '.manual.jpg')).is_file():
             result.update(self.image_metadata('Manuell', '', ''))
@@ -133,7 +213,7 @@ class Images:
         url = f'https://world.openfoodfacts.org/api/v2/product/{ean}.json?fields={fields}'
         page = f'https://world.openfoodfacts.org/product/{ean}'
         try:
-            response = self.session.get(url, timeout=(3, 5))
+            response = self.request(url, timeout=(3, 5))
             if response.status_code == 404:
                 return {}
             response.raise_for_status()
@@ -349,10 +429,13 @@ class Images:
                         except (requests.RequestException, ValueError, TypeError) as error:
                             logging.info('EAN %s: %s Produktseite %s nicht verfügbar: %s',
                                          ean, source, link, error)
+                except ProviderPaused as error:
+                    logging.info('EAN %s: %s übersprungen: %s', ean, source, error)
+                    break
                 except requests.HTTPError as error:
                     logging.info('EAN %s: %s-Suche nicht verfügbar: %s', ean, source, error)
                     status = error.response.status_code if error.response is not None else None
-                    if status in (401, 403, 429):
+                    if status in (401, 403, 429, 503):
                         break
                 except (requests.RequestException, ValueError, TypeError) as error:
                     logging.info('EAN %s: %s-Suche nicht verfügbar: %s', ean, source, error)
