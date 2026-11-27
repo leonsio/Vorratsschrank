@@ -73,15 +73,19 @@ class Screen:
         if page+1 < count:
             self.button((220, y, 308, y+46), '›', lambda: callback(page+1))
 
-    def photo(self, ean, box):
+    def photo(self, ean, box, placeholder=True):
         x, y, right, bottom = box
-        self.box(box)
         path = self.app.images.root / (ean + '.jpg')
         try:
             picture = thumbnail(path, (right-x-6, bottom-y-6), path.stat().st_mtime_ns)
+            self.box(box)
             self.image.paste(picture, ((x+right-picture.width)//2, (y+bottom-picture.height)//2))
         except OSError:
-            self.text((x+right)//2, (y+bottom)//2, '—', 19, MUTED, anchor='mm')
+            if placeholder:
+                self.box(box)
+                self.text((x+right)//2, (y+bottom)//2, '—', 19, MUTED, anchor='mm')
+            return False
+        return True
 
     def home(self):
         app = self.app
@@ -100,12 +104,14 @@ class Screen:
                     lambda: app.go('scan_categories'), BLUE, 19)
         if app.ean:
             product = app.store.product(app.ean)
-            self.photo(app.ean, (74, 146, 246, 297))
+            has_photo = self.photo(app.ean, (74, 146, 246, 297), placeholder=False)
+            if app.scan_completed:
+                x, y = (254, 269) if has_photo else (160, 225)
+                self.draw.ellipse((x-28, y-28, x+28, y+28), fill=GREEN)
+                self.draw.line([(x-13, y), (x-4, y+9), (x+14, y-10)], fill=WHITE, width=5, joint='curve')
             self.center(314, product['name'], size=20, bold=True)
             if app.scanned_date:
                 self.center(344, f'MHD {app.format_date(app.scanned_date)}', size=16, color=MUTED)
-            elif app.ean in app.pending:
-                self.center(344, 'Produktdaten werden gesucht …', size=15, color=MUTED)
         self.center(376 if app.ean else 232, app.message, size=20)
         self.back(app.end_scan)
 

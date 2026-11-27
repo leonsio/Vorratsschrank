@@ -171,6 +171,7 @@ class App:
         self.last_scan_activity = self.last_display_activity = self.since
         self.display_sleeping = False
         self.ean, self.message, self.scanned_date = '', '', None
+        self.scan_completed = False
         self.status = 'Scanner verbinden …'
         self.pool = ThreadPoolExecutor(max_workers=1)
         self.pending = set()
@@ -243,7 +244,7 @@ class App:
     def queue_lookup(self, ean, scanned=False):
         if not valid_ean(ean) or ean in self.pending or (not scanned and self.pending):
             return
-        if self.store.product(ean).get('source'):
+        if self.store.product(ean).get('source') and self.images.cached(ean):
             return
         now = time.monotonic()
         if len(self.pending) >= 8 or now - self.lookup_attempts.get(ean, -300) < 300:
@@ -281,12 +282,14 @@ class App:
                 self.set_trigger(False)
                 self.retrigger_at = self.last_scan_activity + RETRIGGER_DELAY
             code, best_before = decode_scan(code)
+            self.scan_completed = False
             if not code:
                 self.ean, self.message = '', 'Ungültige EAN'
                 return
             self.ean = code = self.store.barcode_key(code)
             self.scanned_date = best_before
             qty, changed = self.store.change(code, self.mode, self.scan_category, best_before)
+            self.scan_completed = changed
             if changed:
                 self.message = f'Bestand hier: {qty}'
             else:

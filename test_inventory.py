@@ -24,6 +24,7 @@ class InventoryUpgradeTests(unittest.TestCase):
         self.addCleanup(temp.cleanup)
         self.path = Path(temp.name)
         self.images = Images(self.path / 'images', shops=False)
+        self.images.lookup = Mock(return_value={})
 
     def setup_store(self):
         store = Store(self.path / 'stock.sqlite3')
@@ -124,11 +125,11 @@ class InventoryUpgradeTests(unittest.TestCase):
         images = Images(self.path / 'images')
         response = Mock(status_code=200)
         response.json.return_value = {'product': {'product_name_de': 'Penne', 'shelf_life_days': 365}}
-        with patch.object(images.session, 'get', return_value=response), patch.object(images, 'page') as shop:
+        with patch.object(images.session, 'get', return_value=response), patch.object(images, 'shop_lookup', return_value={}) as shop:
             data = images.lookup(EAN)
             self.assertEqual((data['name'], data['source'], data['shelf_life_days']),
                              ('Penne', 'Open Food Facts', 365))
-            shop.assert_not_called()
+            shop.assert_called_once_with(EAN)
         response.status_code = 404
         response.json.return_value = {}
         page = ('<script type="application/ld+json">'
@@ -138,6 +139,18 @@ class InventoryUpgradeTests(unittest.TestCase):
                 images, 'download', return_value=page.encode()):
             data = images.lookup(EAN)
             self.assertEqual((data['name'], data['source']), ('Passender Treffer', 'idealo'))
+
+    def test_cached_shop_image_is_not_replaced_by_food_facts(self):
+        images = Images(self.path / 'images')
+        def shop(ean):
+            (images.root / (ean + '.jpg')).write_bytes(b'shop image')
+            return {'name': 'Penne'}
+        response = Mock(status_code=200)
+        response.json.return_value = {'product': {'image_front_url': 'https://example.org/photo.jpg'}}
+        with patch.object(images, 'shop_lookup', side_effect=shop), patch.object(
+                images.session, 'get', return_value=response), patch.object(images, 'download') as download:
+            self.assertEqual(images.lookup(EAN)['name'], 'Penne')
+            download.assert_not_called()
 
     def test_rest_uses_committed_stock_and_bearer_auth(self):
         store = self.setup_store()
