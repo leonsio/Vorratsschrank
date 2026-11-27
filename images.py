@@ -60,50 +60,89 @@ class Images:
         return product_image(self.root, ean).is_file()
 
     def cache_image(self, ean, urls, replace_image=False):
+        """Return the downloaded URL, not a cache hit."""
         target = self.root / (ean + '.jpg')
         if product_image(self.root, ean) != target or (target.is_file() and not replace_image):
-            return True
-        for url in urls:
-            if not isinstance(url, str) or urlsplit(url).scheme != 'https':
+            return ''
+        for url in dict.fromkeys(u for u in urls if isinstance(u, str)):
+            if urlsplit(url).scheme != 'https':
                 continue
             try:
                 save_jpeg(self.download(url, 4_000_000), target)
-                return True
+                logging.info('EAN %s: Bild gespeichert: %s', ean, url)
+                return url
             except (requests.RequestException, ValueError, OSError, Image.DecompressionBombError) as error:
-                logging.info('Produktbild nicht abrufbar: %s', error)
+                logging.info('EAN %s: Bild %s nicht abrufbar: %s', ean, url, error)
+        return ''
 
-        return False
+    @staticmethod
+    def image_metadata(source, page, url):
+        return dict(image_source=source, image_source_url=page, image_url=url)
 
     def lookup(self, ean, replace_image=False):
-        shop, image_saved = {}, False
-        if self.shops and (replace_image or not self.cached(ean)):
-            shop, image_saved = self.shop_lookup(ean, replace_image)
-        return {**shop, **self.food_lookup(ean, replace_image and not image_saved)}
+        logging.info('EAN %s: Produktsuche (Bild erneuern: %s)', ean, replace_image)
+        shop, saved = self.shop_lookup(ean, replace_image) if self.shops else ({}, False)
+        food = self.food_lookup(ean, replace_image, allow_image=not saved)
+        result = {**food, **shop}
+        if (self.root / (ean + '.manual.jpg')).is_file():
+            result.update(self.image_metadata('Manuell', '', ''))
+        logging.info('EAN %s: Name=%s, Namensquelle=%s, neue Bildquelle=%s',
+                     ean, result.get('name'), result.get('name_source'), result.get('image_source'))
+        return result
 
-    def food_lookup(self, ean, replace_image=False):
-        fields = ('product_name_de,product_name,brands,quantity,ingredients_text_de,'
-                  'ingredients_text,nutriscore_grade,categories,shelf_life_days')
-        url = f'https://world.openfoodfacts.org/api/v2/product/{ean}.json?fields={fields},image_front_url,image_url'
+    @staticmethod
+    def code_matches(code, ean):
+        code = str(code).strip()
+        return (len(code) in (8, 12, 13, 14) and code.isascii() and code.isdigit()
+                and code.lstrip('0') == ean.lstrip('0'))
+
+    @staticmethod
+    def name_value(value):
+        name = text_value(value)
+        return name if name and not name.isdigit() else ''
+
+    def food_lookup(self, ean, replace_image=False, allow_image=True):
+        fields = ('code,product_name_de,product_name,product_name_en,product_name_ko,'
+                  'generic_name_de,generic_name,brands,quantity,ingredients_text_de,'
+                  'ingredients_text,nutriscore_grade,categories,shelf_life_days,image_front_url,image_url')
+        url = f'https://world.openfoodfacts.org/api/v2/product/{ean}.json?fields={fields}'
+        page = f'https://world.openfoodfacts.org/product/{ean}'
         try:
             response = self.session.get(url, timeout=(3, 5))
-            if response.status_code != 404:
-                response.raise_for_status()
+            if response.status_code == 404:
+                return {}
+            response.raise_for_status()
             product = response.json().get('product') or {}
-            name = text_value(product.get('product_name_de') or product.get('product_name'))
-            if product and (name or product.get('image_front_url') or product.get('image_url')):
-                self.cache_image(ean, [product.get('image_front_url'), product.get('image_url')], replace_image)
-                result = {
-                    'name': name, 'brand': text_value(product.get('brands')),
-                    'package_size': text_value(product.get('quantity')),
-                    'ingredients': text_value(product.get('ingredients_text_de') or product.get('ingredients_text'), 1200),
-                    'nutriscore': text_value(product.get('nutriscore_grade')).upper(),
-                    'product_categories': text_value(product.get('categories')),
-                    'source': 'Open Food Facts', 'source_url': f'https://world.openfoodfacts.org/product/{ean}',
-                }
-                self.set_shelf_life(result, product.get('shelf_life_days'))
-                return {k: v for k, v in result.items() if v}
-        except (requests.RequestException, ValueError) as error:
-            logging.info('Open Food Facts nicht verfügbar: %s', error)
+            if not isinstance(product, dict) or not product:
+                return {}
+            if product.get('code') and not self.code_matches(product['code'], ean):
+                logging.warning('EAN %s: abweichender Open-Food-Facts-Code', ean)
+                return {}
+            name = next((name for key in ('product_name_de', 'product_name', 'product_name_en',
+                                          'product_name_ko', 'generic_name_de', 'generic_name')
+                         if (name := self.name_value(product.get(key)))), '')
+            result = {
+                'name': name, 'brand': text_value(product.get('brands')),
+                'package_size': text_value(product.get('quantity')),
+                'ingredients': text_value(product.get('ingredients_text_de') or product.get('ingredients_text'), 1200),
+                'nutriscore': text_value(product.get('nutriscore_grade')).upper(),
+                'product_categories': text_value(product.get('categories')),
+            }
+            self.set_shelf_life(result, product.get('shelf_life_days'))
+            result = {k: v for k, v in result.items() if v}
+            if result:
+                result.update(source='Open Food Facts', source_url=page,
+                              food_source='Open Food Facts', food_source_url=page)
+            if name:
+                result.update(name_source='Open Food Facts', name_source_url=page)
+            if allow_image:
+                image_url = self.cache_image(ean, [product.get('image_front_url'), product.get('image_url')],
+                                             replace_image)
+                if image_url:
+                    result.update(self.image_metadata('Open Food Facts', page, image_url))
+            return result
+        except (requests.RequestException, ValueError, TypeError) as error:
+            logging.info('EAN %s: Open Food Facts nicht verfügbar: %s', ean, error)
         return {}
 
     @staticmethod
@@ -111,47 +150,147 @@ class Images:
         if re.fullmatch(r'[0-9]{1,5}', str(value)) and 1 <= int(value) <= 36500:
             result['shelf_life_days'] = int(value)
 
+    @staticmethod
+    def shop_link(host, source, href):
+        url = urlsplit(urljoin(host, href))
+        if url.scheme != 'https' or url.netloc != urlsplit(host).netloc:
+            return ''
+        if source == 'Amazon':
+            match = re.search(r'/(?:dp|gp/product)/([A-Z0-9]{10})(?:/|$)', url.path, re.I)
+            return host + '/dp/' + match[1] if match else ''
+        if source == 'Kaufland':
+            match = re.match(r'/product/([0-9]+)(?:/|$)', url.path)
+            return host + '/product/' + match[1] + '/' if match else ''
+        return host + url.path if '/OffersOfProduct/' in url.path else ''
+
+    @staticmethod
+    def node_value(node):
+        return node.get('content') or node.get('value') or node.get_text(' ', strip=True)
+
+    def labelled_codes(self, root):
+        codes = []
+        for node in root.select('[itemprop^="gtin"], [itemprop="ean"], [itemprop="upc"], '
+                                '[data-gtin], [data-ean], [data-upc]'):
+            for attr in ('data-gtin', 'data-ean', 'data-upc'):
+                if node.has_attr(attr):
+                    codes.append(str(node[attr]))
+            if node.has_attr('itemprop'):
+                codes.append(self.node_value(node))
+        for attr in ('data-gtin', 'data-ean', 'data-upc'):
+            if root.has_attr(attr):
+                codes.append(str(root[attr]))
+        label = r'(?:ean(?:[- ]?(?:8|13))?|gtin(?:[- ]?(?:8|12|13|14))?|upc(?:[- ]?a)?)'
+        for node in root.select('th, dt, td, span, div, li, strong, b'):
+            value = node.get_text(' ', strip=True)
+            if len(value) > 150:
+                continue
+            match = re.fullmatch(label + r'\s*:?\s*([0-9]{8,14})', value, re.I)
+            if match:
+                codes.append(match[1])
+            elif re.fullmatch(label + r'\s*:?', value, re.I):
+                sibling = node.find_next_sibling()
+                if sibling:
+                    codes.append(self.node_value(sibling))
+        return [code.strip() for code in codes
+                if isinstance(code, str) and re.fullmatch(r'[0-9]{8}|[0-9]{12,14}', code.strip())]
+
+    def html_product(self, root, ean, detail=False):
+        codes = self.labelled_codes(root)
+        if not codes or not all(self.code_matches(code, ean) for code in codes):
+            return None
+        name_node = root.select_one('#productTitle, [itemprop="name"], h1' if detail
+                                    else '[itemprop="name"], h2, h3')
+        name = self.name_value(self.node_value(name_node)) if name_node else ''
+        if not name:
+            return None
+        images = []
+        selectors = ('#landingImage, #imgBlkFront, [itemprop="image"], meta[property="og:image"]'
+                     if detail else '[itemprop="image"], img')
+        for node in root.select(selectors):
+            url = (node.get('data-old-hires') or node.get('content') or node.get('data-src')
+                   or node.get('src') or node.get('href'))
+            if url:
+                images.append(url)
+        brand = root.select_one('[itemprop="brand"]')
+        return dict(name=name, image=images,
+                    brand=text_value(self.node_value(brand)) if brand else '')
+
+    def verified_products(self, root, ean, detail=False):
+        for script in root.select('script[type="application/ld+json"]'):
+            try:
+                objects = json.loads(script.string or script.get_text())
+            except ValueError:
+                continue
+            for product in self.products(objects):
+                codes = [product.get(key) for key in
+                         ('gtin', 'gtin8', 'gtin12', 'gtin13', 'gtin14', 'ean', 'upc')]
+                codes = [c for c in codes if c]
+                if codes and all(self.code_matches(code, ean) for code in codes):
+                    yield product
+        if detail:
+            product = self.html_product(root, ean, detail=True)
+            if product:
+                yield product
+        else:
+            for card in root.select('[data-gtin], [data-ean], [data-upc], [itemtype$="/Product"]'):
+                product = self.html_product(card, ean)
+                if product:
+                    yield product
+
     def shop_lookup(self, ean, replace_image=False):
         shops = (
-            ('idealo', 'https://www.idealo.de', '/preisvergleich/MainSearchProductCategory.html?q=', '/OffersOfProduct/'),
-            ('Amazon', 'https://www.amazon.de', '/s?k=', '/dp/'),
+            ('idealo', 'https://www.idealo.de', '/preisvergleich/MainSearchProductCategory.html?q='),
+            ('Amazon', 'https://www.amazon.de', '/s?k='),
+            ('Kaufland', 'https://www.kaufland.de', '/s/?search_value='),
         )
         fallback = {}
-        for source, host, search, marker in shops:
+        need_image = not self.cached(ean) or (
+            replace_image and not (self.root / (ean + '.manual.jpg')).is_file())
+        for source, host, search in shops:
+            search_url = host + search + ean
+            logging.info('EAN %s: %s Suche %s', ean, source, search_url)
             try:
-                soup = self.page(host + search + ean)
-                candidates = [host + search + ean]
-                candidates.extend(dict.fromkeys(
-                    urljoin(host, a['href']) for a in soup.select('a[href]')
-                    if marker in a['href'] and urljoin(host, a['href']).startswith(host + '/')))
-                for link in candidates[:3]:
-                    detail = soup if link == candidates[0] else self.page(link)
-                    for script in detail.select('script[type="application/ld+json"]'):
-                        try:
-                            objects = json.loads(script.string or script.get_text())
-                        except ValueError:
-                            continue
-                        for product in self.products(objects):
-                            codes = [str(product.get(key, '')) for key in
-                                     ('gtin', 'gtin8', 'gtin12', 'gtin13', 'gtin14')]
-                            name = text_value(product.get('name'))
-                            if not name or not any(c.isdigit() and c.lstrip('0') == ean.lstrip('0') for c in codes):
+                soup = self.page(search_url)
+                links = list(dict.fromkeys(
+                    link for a in soup.select('a[href]')
+                    if (link := self.shop_link(host, source, a['href']))))
+                for link, document in [(search_url, soup)] + [(link, None) for link in links[:5]]:
+                    try:
+                        detail = document is None
+                        if detail:
+                            document = self.page(link)
+                        for product in self.verified_products(document, ean, detail):
+                            name = self.name_value(product.get('name'))
+                            if not name:
                                 continue
                             images = product.get('image') or []
                             if isinstance(images, (str, dict)):
                                 images = [images]
-                            image_saved = self.cache_image(
-                                ean, [i.get('url') if isinstance(i, dict) else i for i in images[:3]], replace_image)
+                            if not isinstance(images, list):
+                                images = []
+                            urls = [(i.get('url') or i.get('contentUrl')) if isinstance(i, dict) else i
+                                    for i in images[:5]]
+                            urls = [urljoin(link, u) for u in urls if isinstance(u, str) and u]
                             brand = product.get('brand')
                             result = dict(name=name, source=source, source_url=link,
-                                        brand=text_value(brand.get('name') if isinstance(brand, dict) else brand))
-                            if image_saved:
-                                return {key: value for key, value in result.items() if value}, True
+                                          name_source=source, name_source_url=link,
+                                          brand=text_value(brand.get('name') if isinstance(brand, dict) else brand))
+                            result = {key: value for key, value in result.items() if value}
+                            logging.info('EAN %s: %s verifizierter Treffer %s (%s)', ean, source, name, link)
                             if not fallback:
                                 fallback = result
-            except (requests.RequestException, ValueError) as error:
-                logging.info('%s-Suche nicht verfügbar: %s', source, error)
-        return {key: value for key, value in fallback.items() if value}, False
+                            if not need_image:
+                                return fallback, False
+                            image_url = self.cache_image(ean, urls, replace_image)
+                            if image_url:
+                                return {**result, **fallback,
+                                        **self.image_metadata(source, link, image_url)}, True
+                    except (requests.RequestException, ValueError, TypeError) as error:
+                        logging.info('EAN %s: %s Produktseite %s nicht verfügbar: %s',
+                                     ean, source, link, error)
+            except (requests.RequestException, ValueError, TypeError) as error:
+                logging.info('EAN %s: %s-Suche nicht verfügbar: %s', ean, source, error)
+        return fallback, False
 
     def page(self, url):
         return BeautifulSoup(self.download(url, 3_000_000), 'html.parser')
