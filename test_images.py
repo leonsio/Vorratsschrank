@@ -8,7 +8,7 @@ import requests
 from bs4 import BeautifulSoup
 from PIL import Image
 
-from images import Images
+from images import Images, valid_product_name
 from store import Store
 
 EAN = '8801047221432'
@@ -60,6 +60,29 @@ class ProductLookupTests(unittest.TestCase):
         self.assertEqual(result['food_source'], 'Open Food Facts')
         self.assertEqual(result['ingredients'], 'Seetang, Salz')
         self.assertTrue(self.image.is_file())
+
+    def test_direct_tavato_fallback(self):
+        def page(url):
+            if url == 'https://www.tavato.de/p/' + EAN:
+                return html('<h1>Gerösteter Seetang, 20 g</h1>'
+                            '<h3>EAN: ' + EAN + '</h3>'
+                            '<meta property="og:image" content="' + PHOTO + '">')
+            raise requests.HTTPError('403')
+        with patch.object(self.images, 'page', side_effect=page), \
+                patch.object(self.images, 'download', return_value=jpeg()), \
+                self.food(product_name='Wodorosty morskie nori'):
+            result = self.images.lookup(EAN, replace_image=True)
+        self.assertEqual(result['name_source'], 'Tavato')
+        self.assertEqual(result['image_source'], 'Tavato')
+        self.assertEqual(result['name'], 'Gerösteter Seetang, 20 g')
+
+    def test_amazon_title_precedes_cart_controls(self):
+        page = html('<span itemprop="name">Hinzufügen zum Einkaufswagen...</span>'
+                    '<h1><span id="productTitle">Nori Snack</span></h1>'
+                    '<div>UPC: ' + EAN + '</div>')
+        product = self.images.html_product(page, EAN, detail=True)
+        self.assertEqual(product['name'], 'Nori Snack')
+        self.assertEqual(valid_product_name('Hinzufügen zum Einkaufswagen...'), '')
 
     def test_wrong_code_and_echoed_query_are_rejected(self):
         page = html('<input value="' + EAN + '"><h1>Falsches Produkt</h1>'

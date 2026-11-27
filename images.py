@@ -3,6 +3,7 @@ import io
 import json
 import logging
 import re
+import time
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 from urllib.parse import urljoin, urlsplit
@@ -14,6 +15,16 @@ from PIL import Image, ImageOps
 
 def text_value(value, limit=220):
     return ' '.join(value.split())[:limit] if isinstance(value, str) else ''
+
+
+def valid_product_name(value):
+    name = text_value(value)
+    if not name or name.isdigit():
+        return ''
+    if re.match(r'^(?:hinzufügen zum einkaufswagen|zum einkaufswagen hinzufügen|in den warenkorb|in den einkaufswagen|add to (?:cart|basket)|buy now|jetzt kaufen|amazon\.de|captcha|robot check|access denied|produkt nicht gefunden|seite nicht gefunden)\b',
+                name, re.I):
+        return ''
+    return name
 
 
 def product_image(root, ean):
@@ -47,10 +58,13 @@ class Images:
             f'BarcodeVorrat/2.0 ({contact or "private Raspberry Pi inventory"})')
 
     def download(self, url, limit):
-        with self.session.get(url, timeout=(3, 5), stream=True) as response:
+        deadline = time.monotonic() + 8
+        with self.session.get(url, timeout=(3, 4), stream=True) as response:
             response.raise_for_status()
             data = bytearray()
             for chunk in response.iter_content(16384):
+                if time.monotonic() > deadline:
+                    raise requests.Timeout('Download-Zeitlimit erreicht')
                 data.extend(chunk)
                 if len(data) > limit:
                     raise ValueError('Antwort zu groß')
@@ -98,12 +112,11 @@ class Images:
 
     @staticmethod
     def name_value(value):
-        name = text_value(value)
-        return name if name and not name.isdigit() else ''
+        return valid_product_name(value)
 
     def food_lookup(self, ean, replace_image=False, allow_image=True):
         fields = ('code,product_name_de,product_name,product_name_en,product_name_ko,'
-                  'generic_name_de,generic_name,brands,quantity,ingredients_text_de,'
+                  'generic_name_de,generic_name,generic_name_en,brands,quantity,ingredients_text_de,'
                   'ingredients_text,nutriscore_grade,categories,shelf_life_days,image_front_url,image_url')
         url = f'https://world.openfoodfacts.org/api/v2/product/{ean}.json?fields={fields}'
         page = f'https://world.openfoodfacts.org/product/{ean}'
@@ -118,8 +131,8 @@ class Images:
             if product.get('code') and not self.code_matches(product['code'], ean):
                 logging.warning('EAN %s: abweichender Open-Food-Facts-Code', ean)
                 return {}
-            name = next((name for key in ('product_name_de', 'product_name', 'product_name_en',
-                                          'product_name_ko', 'generic_name_de', 'generic_name')
+            name = next((name for key in ('product_name_de', 'generic_name_de', 'product_name_en',
+                                          'generic_name_en', 'product_name', 'generic_name', 'product_name_ko')
                          if (name := self.name_value(product.get(key)))), '')
             result = {
                 'name': name, 'brand': text_value(product.get('brands')),
@@ -128,6 +141,8 @@ class Images:
                 'nutriscore': text_value(product.get('nutriscore_grade')).upper(),
                 'product_categories': text_value(product.get('categories')),
             }
+            if result['nutriscore'] not in ('A', 'B', 'C', 'D', 'E'):
+                result.pop('nutriscore')
             self.set_shelf_life(result, product.get('shelf_life_days'))
             result = {k: v for k, v in result.items() if v}
             if result:
@@ -179,18 +194,25 @@ class Images:
         for attr in ('data-gtin', 'data-ean', 'data-upc'):
             if root.has_attr(attr):
                 codes.append(str(root[attr]))
-        label = r'(?:ean(?:[- ]?(?:8|13))?|gtin(?:[- ]?(?:8|12|13|14))?|upc(?:[- ]?a)?)'
-        for node in root.select('th, dt, td, span, div, li, strong, b'):
-            value = node.get_text(' ', strip=True)
-            if len(value) > 150:
+        label = r'(?:ean(?:[- ]?(?:8|13))?|gtin(?:[- ]?(?:8|12|13|14))?|upc(?:[- ]?a)?|barcode)'
+        # Only visit text containing a code label, not every nested container.
+        for value in root.find_all(string=re.compile(r'\b' + label + r'\b', re.I)):
+            node = value.parent
+            if node.name in ('script', 'style', 'title'):
                 continue
-            match = re.fullmatch(label + r'\s*:?\s*([0-9]{8,14})', value, re.I)
-            if match:
-                codes.append(match[1])
-            elif re.fullmatch(label + r'\s*:?', value, re.I):
-                sibling = node.find_next_sibling()
-                if sibling:
-                    codes.append(self.node_value(sibling))
+            for candidate in (node, node.parent):
+                if not candidate or candidate.name in ('body', 'html', '[document]'):
+                    continue
+                value = candidate.get_text(' ', strip=True)
+                if len(value) > 150:
+                    continue
+                match = re.fullmatch(label + r'\s*:?\s*([0-9]{8,14})', value, re.I)
+                if match:
+                    codes.append(match[1])
+                elif re.fullmatch(label + r'\s*:?', value, re.I):
+                    sibling = candidate.find_next_sibling()
+                    if sibling:
+                        codes.append(self.node_value(sibling))
         return [code.strip() for code in codes
                 if isinstance(code, str) and re.fullmatch(r'[0-9]{8}|[0-9]{12,14}', code.strip())]
 
@@ -198,9 +220,18 @@ class Images:
         codes = self.labelled_codes(root)
         if not codes or not all(self.code_matches(code, ean) for code in codes):
             return None
-        name_node = root.select_one('#productTitle, [itemprop="name"], h1' if detail
-                                    else '[itemprop="name"], h2, h3')
-        name = self.name_value(self.node_value(name_node)) if name_node else ''
+        # CSS selector lists return document order, not preference order.
+        # Amazon often places shopping controls before the actual product title.
+        selectors = ('#productTitle', 'h1#title', 'h1', 'meta[property="og:title"]') if detail else (
+            'h2', 'h3', '[itemprop="name"]')
+        name = ''
+        for selector in selectors:
+            for node in root.select(selector):
+                name = self.name_value(self.node_value(node))
+                if name:
+                    break
+            if name:
+                break
         if not name:
             return None
         images = []
@@ -242,6 +273,7 @@ class Images:
             ('idealo', 'https://www.idealo.de', '/preisvergleich/MainSearchProductCategory.html?q='),
             ('Amazon', 'https://www.amazon.de', '/s?k='),
             ('Kaufland', 'https://www.kaufland.de', '/s/?search_value='),
+            ('Tavato', 'https://www.tavato.de', '/p/'),
         )
         fallback = {}
         need_image = not self.cached(ean) or (
@@ -249,15 +281,21 @@ class Images:
         for source, host, search in shops:
             search_url = host + search + ean
             logging.info('EAN %s: %s Suche %s', ean, source, search_url)
+            started = time.monotonic()
             try:
                 soup = self.page(search_url)
-                links = list(dict.fromkeys(
+                direct = source == 'Tavato'
+                links = [] if direct else list(dict.fromkeys(
                     link for a in soup.select('a[href]')
                     if (link := self.shop_link(host, source, a['href']))))
-                for link, document in [(search_url, soup)] + [(link, None) for link in links[:5]]:
+                logging.info('EAN %s: %s %d Produktlinks gefunden', ean, source, len(links))
+                for link, document in [(search_url, soup)] + [(link, None) for link in links[:2]]:
+                    if time.monotonic() - started > 20:
+                        logging.info('EAN %s: %s Zeitlimit, nächste Quelle', ean, source)
+                        break
                     try:
-                        detail = document is None
-                        if detail:
+                        detail = direct or document is None
+                        if document is None:
                             document = self.page(link)
                         for product in self.verified_products(document, ean, detail):
                             name = self.name_value(product.get('name'))
@@ -290,10 +328,19 @@ class Images:
                                      ean, source, link, error)
             except (requests.RequestException, ValueError, TypeError) as error:
                 logging.info('EAN %s: %s-Suche nicht verfügbar: %s', ean, source, error)
+            logging.info('EAN %s: %s beendet (%.1fs), kein vollständiger neuer Treffer',
+                         ean, source, time.monotonic() - started)
         return fallback, False
 
     def page(self, url):
-        return BeautifulSoup(self.download(url, 3_000_000), 'html.parser')
+        data = self.download(url, 3_000_000)
+        try:
+            return BeautifulSoup(data, 'lxml')
+        except Exception as error:
+            from bs4 import FeatureNotFound
+            if not isinstance(error, FeatureNotFound):
+                raise
+            return BeautifulSoup(data, 'html.parser')
 
     def products(self, obj):
         if isinstance(obj, list):

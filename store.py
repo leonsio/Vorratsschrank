@@ -1,6 +1,8 @@
 import json
 import re
 import sqlite3
+
+from images import valid_product_name
 from datetime import date
 
 
@@ -188,9 +190,14 @@ class Store:
             row = self.db.execute('SELECT metadata FROM products WHERE ean=?', (ean,)).fetchone()
             previous = json.loads(row['metadata']) if row else {}
             # A partial response must not relabel an already known product name.
-            if previous.get('name') and not metadata.get('name'):
+            if previous.get('name') and not valid_product_name(previous['name']):
+                for key in ('name', 'source', 'source_url', 'name_source', 'name_source_url'):
+                    previous.pop(key, None)
+            if previous.get('name') and (not metadata.get('name') or (
+                    previous.get('name_source') in ('idealo', 'Amazon', 'Kaufland', 'Tavato')
+                    and metadata.get('name_source') == 'Open Food Facts')):
                 metadata = {k: v for k, v in metadata.items()
-                            if k not in ('source', 'source_url', 'name_source', 'name_source_url')}
+                            if k not in ('name', 'source', 'source_url', 'name_source', 'name_source_url')}
             metadata = {**previous, **metadata}
             self.db.execute('INSERT INTO products(ean, metadata) VALUES (?, ?) ON CONFLICT(ean) '
                             'DO UPDATE SET metadata=excluded.metadata', (ean, json.dumps(metadata)))
@@ -214,7 +221,7 @@ class Store:
             row = self.db.execute('SELECT * FROM products WHERE ean=?', (ean,)).fetchone()
         data = json.loads(row['metadata']) if row else {}
         data['ean'] = ean
-        data['name'] = (row['custom_name'] if row else None) or data.get('name') or ean
+        data['name'] = (row['custom_name'] if row else None) or valid_product_name(data.get('name')) or ean
         if row and row['shelf_life_days'] is not None:
             data['shelf_life_days'] = row['shelf_life_days']
         return data
