@@ -65,7 +65,7 @@ Beim Check-in oder Check-out erscheint sofort ein Haken für eine erfolgreiche B
 
 ## Home Assistant
 
-REST und MQTT sind einzeln oder gemeinsam aktivierbar. Die Schnittstellen liefern Bestandsdaten für die Anzeige. Die Buchungen und Änderungen erfolgen am Touchdisplay.
+REST und MQTT sind einzeln oder gemeinsam aktivierbar. Die [HACS-Integration Vorratsschrank](https://github.com/leonsio/ha-vorratsschrank) nutzt REST zum Anzeigen und Bearbeiten des Bestands sowie zum Einbuchen per iPhone-Kamera. Die nachfolgenden YAML-Beispiele dienen zur reinen Bestandsanzeige.
 
 ### REST
 
@@ -85,7 +85,7 @@ In `/etc/barcode-vorrat/config.json` ergänzen. Das Token ersetzen. `0.0.0.0` la
 2. HA-Konfiguration prüfen und neu laden bzw. HA neu starten. Der Sensor **Barcode Vorrat Bestand** enthält die Stückzahl und die Attribute `items`, `categories`, `product_count`.
 3. [home-assistant-karte.yaml](home-assistant-karte.yaml) als manuelle Karte einfügen. Abweichende Sensor-ID an beiden Stellen der Karte anpassen.
 
-Die Endpunkte sind `GET /api/v1/inventory` und `GET /api/v1/images/<EAN>.jpg`. REST verwendet HTTP und ist fürs Heimnetz vorgesehen. Für Bilder in der HA-Karte `public_images` aktivieren und in der Karte die Basis-URL eintragen. Die Bilder sind dann im Heimnetz ohne Token abrufbar. Das verwendete Gerät muss den Pi erreichen können. Ein über HTTPS geöffneter HA-Client benötigt auch für die Bilder eine HTTPS-Adresse.
+Die Endpunkte sind `GET /api/v1/inventory`, `POST /api/v1/inventory` und `GET /api/v1/images/<EAN>.jpg`. `POST` benötigt ein gültiges Bearer-Token. Für die HACS-Integration kann `public_images` auf `false` bleiben. Für die folgende ältere YAML-Karte gelten die Hinweise zu öffentlichen Bildern. REST verwendet HTTP und ist fürs Heimnetz vorgesehen. Für Bilder in der HA-Karte `public_images` aktivieren und in der Karte die Basis-URL eintragen. Die Bilder sind dann im Heimnetz ohne Token abrufbar. Das verwendete Gerät muss den Pi erreichen können. Ein über HTTPS geöffneter HA-Client benötigt auch für die Bilder eine HTTPS-Adresse.
 
 ### MQTT
 
@@ -116,3 +116,4 @@ Nach Installation der Python-Abhängigkeiten laufen die Tests mit `python3 -m un
 ## Lizenz
 
 [MIT](LICENSE)
+

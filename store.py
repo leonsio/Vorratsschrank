@@ -53,6 +53,7 @@ class Store:
         if not self.db.execute('SELECT 1 FROM categories WHERE id=?', (category_id,)).fetchone():
             raise ValueError('Kategorie existiert nicht')
         self.save_setting('default_category', category_id)
+        self.revision += 1
 
     def save_category(self, name, category_id=None):
         name = name.strip()
@@ -198,3 +199,4 @@ class Store:
         with self.db:
             self.db.execute('INSERT INTO settings VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value',
                             (key, value))
+

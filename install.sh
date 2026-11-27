@@ -12,7 +12,7 @@ raspi-config nonint do_i2c 0
 id barcode-vorrat >/dev/null 2>&1 || useradd --system --user-group --home-dir /var/lib/barcode-vorrat --shell /usr/sbin/nologin barcode-vorrat
 usermod -aG input,spi,i2c,gpio,dialout barcode-vorrat
 install -d /opt/barcode-vorrat /var/lib/barcode-vorrat /etc/barcode-vorrat
-cp app.py store.py images.py screens.py interfaces.py uart.py /opt/barcode-vorrat/
+cp app.py store.py images.py screens.py interfaces.py uart.py inventory_api.py /opt/barcode-vorrat/
 cp -r vendor /opt/barcode-vorrat/
 if [ ! -f /etc/barcode-vorrat/config.json ]; then
   install -m 640 -o root -g barcode-vorrat config.json /etc/barcode-vorrat/config.json
@@ -22,3 +22,4 @@ install -m 644 barcode-vorrat.service /etc/systemd/system/
 systemctl daemon-reload
 printf '\nUART-Port und Baudrate in /etc/barcode-vorrat/config.json bei Bedarf anpassen. Für USB scanner_mode auf usb setzen und den Eingabepfad eintragen.\n'
 printf '\nDanach: sudo systemctl enable --now barcode-vorrat\nSPI/I2C benötigen ggf. einen Neustart. Bestehende Display-Demos vorher beenden.\n'
+

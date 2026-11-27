@@ -48,10 +48,11 @@ if ! /usr/bin/python3 -c 'import serial, paho.mqtt.client' 2>/dev/null; then
 fi
 usermod -aG dialout barcode-vorrat
 systemctl stop barcode-vorrat
-install -m 644 app.py store.py images.py screens.py interfaces.py uart.py /opt/barcode-vorrat/
+install -m 644 app.py store.py images.py screens.py interfaces.py uart.py inventory_api.py /opt/barcode-vorrat/
 rm -rf /opt/barcode-vorrat/vendor
 cp -r vendor /opt/barcode-vorrat/vendor
 install -m 644 barcode-vorrat.service /etc/systemd/system/barcode-vorrat.service
 systemctl daemon-reload
 systemctl restart barcode-vorrat
 systemctl --no-pager status barcode-vorrat
+

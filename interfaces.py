@@ -1,8 +1,9 @@
-"""Read-only inventory feeds for Home Assistant."""
+"""Inventory interfaces for Home Assistant."""
 import hmac
 import json
 import logging
 import threading
+from concurrent.futures import Future, TimeoutError
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlsplit
 
@@ -14,10 +15,12 @@ def encode(obj):
 
 
 class Rest:
-    def __init__(self, config, images):
+    def __init__(self, config, images, submit=None):
         self.inventory = b'{}'
         token = config.get('token', '')
         self.authorization = ('Bearer ' + token).encode() if token else b''
+        submit = submit if token else None
+        self.writable = submit is not None
         public_images = config.get('public_images', False)
         service = self
 
@@ -42,8 +45,41 @@ class Rest:
                 else:
                     self.send_error(404)
 
-            def reply(self, data, content_type, cache):
-                self.send_response(200)
+            def do_POST(self):
+                if urlsplit(self.path).path != '/api/v1/inventory':
+                    self.send_error(404)
+                    return
+                if not submit or not hmac.compare_digest(
+                        service.authorization, self.headers.get('Authorization', '').encode()):
+                    self.send_error(401)
+                    return
+                try:
+                    self.connection.settimeout(5)
+                    size = int(self.headers.get('Content-Length', '0'))
+                    if not 0 < size <= 4096:
+                        raise ValueError()
+                    payload = json.loads(self.rfile.read(size))
+                    if not isinstance(payload, dict):
+                        raise ValueError()
+                except (ValueError, OSError):
+                    self.send_error(400)
+                    return
+                result = Future()
+                if not submit(payload, result):
+                    self.send_error(503)
+                    return
+                try:
+                    data = result.result(timeout=5)
+                except TimeoutError:
+                    if result.cancel():
+                        self.send_error(503)
+                        return
+                    data = result.result()
+                status = 400 if 'error' in data else 200
+                self.reply(encode(data), 'application/json; charset=utf-8', 'no-store', status)
+
+            def reply(self, data, content_type, cache, status=200):
+                self.send_response(status)
                 self.send_header('Content-Type', content_type)
                 self.send_header('Content-Length', str(len(data)))
                 self.send_header('Cache-Control', cache)
@@ -139,14 +175,14 @@ class Mqtt:
 
 
 class Interfaces:
-    def __init__(self, config, store, images):
+    def __init__(self, config, store, images, submit=None):
         self.rest = self.mqtt = None
         self.store, self.images = store, images
         self.revision = None
         rest, mqtt = config.get('rest', {}), config.get('mqtt', {})
         if rest.get('enabled'):
             try:
-                self.rest = Rest(rest, images)
+                self.rest = Rest(rest, images, submit)
             except (OSError, ValueError):
                 logging.exception('REST konnte nicht gestartet werden')
         if mqtt.get('enabled'):
@@ -179,7 +215,7 @@ class Interfaces:
             category['quantity'] = totals[category['id']]
         summary = {'total_quantity': sum(totals.values()), 'product_count': len({i['ean'] for i in items}),
                    'categories': categories}
-        inventory = encode(dict(summary, items=items))
+        inventory = encode(dict(summary, items=items, default_category_id=self.store.default_category(), writable=bool(self.rest and self.rest.writable)))
         if self.rest:
             self.rest.inventory = inventory
         if self.mqtt:
@@ -191,3 +227,4 @@ class Interfaces:
             self.rest.close()
         if self.mqtt:
             self.mqtt.close()
+

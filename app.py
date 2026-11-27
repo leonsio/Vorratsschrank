@@ -14,6 +14,7 @@ from screens import Screen
 from store import Store, valid_ean
 from images import Images
 from interfaces import Interfaces
+from inventory_api import apply_inventory_action
 from uart import decode_scan, uart_scanner
 
 
@@ -487,7 +488,16 @@ def main():
     else:
         target, arguments = usb_scanner, (config['scanner'], events, stop)
     worker = threading.Thread(target=target, args=arguments, daemon=True)
-    interfaces = Interfaces(config, app.store, app.images.root)
+    requests = queue.Queue(maxsize=16)
+
+    def submit(payload, result):
+        try:
+            requests.put_nowait((payload, result))
+        except queue.Full:
+            return False
+        return True
+
+    interfaces = Interfaces(config, app.store, app.images.root, submit)
     worker.start()
     dirty = False
     try:
@@ -511,6 +521,22 @@ def main():
                     break
                 app.handle(kind, data)
                 dirty = True
+            try:
+                payload, result = requests.get_nowait()
+            except queue.Empty:
+                pass
+            else:
+                if result.set_running_or_notify_cancel():
+                    try:
+                        reply = apply_inventory_action(app.store, app.queue_lookup, payload)
+                        interfaces.refresh()
+                        dirty = True
+                    except ValueError as error:
+                        reply = {'error': str(error)}
+                    except Exception:
+                        logging.exception('REST-Buchung fehlgeschlagen')
+                        reply = {'error': 'Buchungsstatus unklar. Bestand aktualisieren.'}
+                    result.set_result(reply)
             interfaces.refresh()
             if dirty and not app.display_sleeping:
                 hardware.show(app.render())
@@ -530,3 +556,4 @@ def main():
 if __name__ == '__main__':
     logging.basicConfig(level=logging.INFO)
     main()
+
