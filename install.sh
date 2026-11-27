@@ -19,7 +19,7 @@ if [ ! -f /etc/barcode-vorrat/config.json ]; then
 fi
 chown -R barcode-vorrat:barcode-vorrat /var/lib/barcode-vorrat
 install -m 644 barcode-vorrat.service /etc/systemd/system/
-systemctl daemon-reload
+bash install-admin.sh
 printf '\nUART-Port und Baudrate in /etc/barcode-vorrat/config.json bei Bedarf anpassen. Für USB scanner_mode auf usb setzen und den Eingabepfad eintragen.\n'
 printf '\nDanach: sudo systemctl enable --now barcode-vorrat\nSPI/I2C benötigen ggf. einen Neustart. Bestehende Display-Demos vorher beenden.\n'
 

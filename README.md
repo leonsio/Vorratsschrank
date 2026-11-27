@@ -38,6 +38,36 @@ sudo bash update.sh
 
 Beim ersten Start übernimmt die App die alte SQLite-Bestandsliste nach **Ohne Kategorie** und verwendet den vorhandenen Bildcache. `update.sh` ohne Argument übernimmt die vorhandene Scanner- und Displaykonfiguration. Falls dort für einen UART-Scanner ausdrücklich `"scanner_mode": "usb"` gesetzt ist, den Wert auf `uart` ändern und den Dienst neu starten.
 
+## Lokale Webverwaltung
+
+`install.sh` und `update.sh` richten die Webverwaltung automatisch ein.
+Im selben lokalen Netz `http://<Pi-IP>:8080` öffnen. Die IP zeigt auf dem Pi
+`hostname -I`. Der Benutzer heißt `admin`. Das bei der Einrichtung erzeugte
+Passwort zeigt `sudo cat /etc/barcode-vorrat/admin-password`. Es bleibt bei
+Updates gültig. Die Verbindung nutzt HTTP. Den Port ausschließlich in einem
+vertrauenswürdigen lokalen Netz verwenden und im Router keine Portfreigabe
+einrichten.
+
+- **Bestand** zeigt Produkte, Kategorien und Stückzahlen, bietet eine Suche,
+  manuelle Ein- und Ausbuchungen mit Kategorie und optionalem MHD und
+  exportiert den gesamten Bestand als CSV.
+  Die Weboberfläche und das Touchdisplay verwenden dieselbe SQLite-Datenbank.
+- **Gerät** zeigt den Status des Scanner-Dienstes und verwaltet UART, Display
+  und Touch. Speichern übernimmt die Werte über einen Neustart des
+  Scanner-Dienstes. Der separate Webdienst bleibt erreichbar.
+- Der Browser speichert Gerätewerte in `/var/lib/barcode-admin/settings.json`.
+  Diese Werte haben Vorrang vor den gleichnamigen Feldern in
+  `/etc/barcode-vorrat/config.json`. Für die ursprünglichen Werte den Inhalt
+  der Browser-Einstellungsdatei auf `{}` setzen. Systemd übernimmt die Änderung
+  über `barcode-admin-apply.path`. Der Datenpfad kommt aus `config.json`.
+- Zum Ändern des Webpassworts die Datei `/etc/barcode-vorrat/admin-password`
+  mit `sudoedit` bearbeiten (eine Zeile, mindestens 16 Zeichen) und
+  `sudo systemctl restart barcode-admin` ausführen.
+
+Raspberry Pi OS, WLAN und Betriebssystem-Updates werden weiterhin am Pi oder
+per SSH verwaltet. Bei einem abweichenden Datenverzeichnis müssen beide
+systemd-Dienste Schreibzugriff auf diesen Pfad erhalten.
+
 ## Scanner
 
 - **USB HID** · `"scanner_mode": "usb"`, unter `scanner` den Pfad aus `/dev/input/by-id/` mit `-event-kbd` eintragen. Scanner auf Germany und Enter als Suffix einstellen. Das optionale Argument `sudo bash update.sh /dev/input/by-id/…-event-kbd` setzt den USB-Modus und deaktiviert den alten GPIO-Auslöser.

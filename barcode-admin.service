@@ -1,0 +1,18 @@
+[Unit]
+Description=Barcode-Vorrat Webverwaltung
+After=local-fs.target
+
+[Service]
+User=barcode-vorrat
+Group=barcode-vorrat
+ExecStart=/usr/bin/python3 /opt/barcode-vorrat/admin.py --config /etc/barcode-vorrat/config.json --settings /var/lib/barcode-admin/settings.json --password-file /etc/barcode-vorrat/admin-password --host 0.0.0.0
+Restart=on-failure
+RestartSec=3
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/barcode-vorrat /var/lib/barcode-admin
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target

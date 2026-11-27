@@ -33,11 +33,15 @@ class Store:
             CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value INTEGER NOT NULL);
         """)
         with self.db:
+            self.db.execute("BEGIN IMMEDIATE")
             if self.db.execute("SELECT 1 FROM sqlite_master WHERE name='inventory' AND type='table'").fetchone():
                 self.db.execute('INSERT OR IGNORE INTO products(ean) SELECT ean FROM inventory')
                 self.db.execute('INSERT INTO stock(ean, category_id, quantity) SELECT ean, 1, quantity FROM inventory')
                 self.db.execute('DROP TABLE inventory')
         self.revision = 0
+
+    def data_version(self):
+        return self.db.execute("PRAGMA data_version").fetchone()[0]
 
     def categories(self):
         return [dict(row) for row in self.db.execute(
@@ -76,6 +80,7 @@ class Store:
         if category_id == 1:
             raise ValueError('„Ohne Kategorie“ ist fest vorgegeben')
         with self.db:
+            self.db.execute("BEGIN IMMEDIATE")
             for row in self.db.execute('SELECT * FROM stock WHERE category_id=?', (category_id,)).fetchall():
                 self.add_lot(row['ean'], 1, row['best_before'], row['quantity'])
             self.db.execute('DELETE FROM stock WHERE category_id=?', (category_id,))
@@ -110,6 +115,7 @@ class Store:
         if best_before:
             best_before = date.fromisoformat(best_before).isoformat()
         with self.db:
+            self.db.execute("BEGIN IMMEDIATE")
             if mode == 'in':
                 self.db.execute('INSERT OR IGNORE INTO products(ean) VALUES (?)', (ean,))
                 self.add_lot(ean, category_id, best_before or '')
@@ -153,6 +159,7 @@ class Store:
         if category_id == target_category_id:
             return
         with self.db:
+            self.db.execute("BEGIN IMMEDIATE")
             lots = self.lots(ean, category_id)
             if not lots:
                 raise ValueError('Produkt ist hier nicht im Bestand')

@@ -1,0 +1,8 @@
+[Unit]
+Description=Änderungen aus der Barcode-Webverwaltung übernehmen
+
+[Path]
+PathChanged=/var/lib/barcode-admin/settings.json
+
+[Install]
+WantedBy=multi-user.target

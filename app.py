@@ -1,7 +1,6 @@
 #!/usr/bin/env python3
 import argparse
 import errno
-import json
 import logging
 import queue
 import signal
@@ -12,6 +11,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from datetime import date
 from screens import Screen
+from admin import load_config
 from store import Store, valid_ean
 from images import Images
 from interfaces import Interfaces
@@ -545,9 +545,10 @@ class App:
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('--config', default='config.json')
+    parser.add_argument('--settings', type=Path)
     parser.add_argument('--preview', action='store_true', help='Nur Menü als PNG rendern, keine Hardware')
     args = parser.parse_args()
-    config = json.loads(Path(args.config).read_text())
+    config = load_config(Path(args.config), args.settings)
     root = Path(config.get('data_dir', '/var/lib/barcode-vorrat'))
     root.mkdir(parents=True, exist_ok=True)
     events, stop = queue.Queue(), threading.Event()
@@ -583,10 +584,16 @@ def main():
     interfaces = Interfaces(config, app.store, app.images.root, submit)
     worker.start()
     dirty = False
+    data_version = app.store.data_version()
     try:
         hardware.show(app.render())
         app.last_display_activity = time.monotonic()
         while not stop.is_set():
+            version = app.store.data_version()
+            if version != data_version:
+                data_version = version
+                app.store.revision += 1
+                dirty = True
             app.refresh_stock()
             dirty = app.expire_scan() or dirty
             if app.expire_display():

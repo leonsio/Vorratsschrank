@@ -1,0 +1,6 @@
+[Unit]
+Description=Barcode-Scanner-Dienst nach Änderung neu starten
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/systemctl restart barcode-vorrat.service
