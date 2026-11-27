@@ -85,7 +85,26 @@ class Frames:
         return frame
 
 
-def uart_scanner(config, events, stop):
+ACK = bytes.fromhex('02 00 00 01 00 33 31')
+WAKE = bytes.fromhex('7E 00 08 01 00 D9 00 DB 26')
+TRIGGER = bytes.fromhex('7E 00 08 01 00 02 01 AB CD')
+CANCEL = bytes.fromhex('7E 00 08 01 00 02 00 AB CD')
+
+
+def strip_ack(buffer, data):
+    buffer.extend(data)
+    buffer[:] = buffer.replace(ACK, b'')
+    for size in range(min(len(buffer), len(ACK) - 1), 0, -1):
+        if buffer.endswith(ACK[:size]):
+            data = bytes(buffer[:-size])
+            del buffer[:-size]
+            return data
+    data = bytes(buffer)
+    buffer.clear()
+    return data
+
+
+def uart_scanner(config, events, stop, active):
     import serial
 
     path = config.get('uart_port', '/dev/serial0')
@@ -93,12 +112,36 @@ def uart_scanner(config, events, stop):
     gap = max(0, int(config.get('uart_gap_ms', 200))) / 1000
     while not stop.is_set():
         try:
-            with serial.Serial(path, baudrate=baud, timeout=.05, exclusive=True) as port:
+            with serial.Serial(path, baudrate=baud, timeout=.05, write_timeout=.5, exclusive=True) as port:
                 port.reset_input_buffer()
                 events.put(('status', 'UART-Scanner bereit'))
                 frame, last = Frames(), 0
+                phase, deadline = 'idle', 0
+                pending = bytearray()
                 while not stop.is_set():
+                    now = time.monotonic()
+                    if not active.is_set():
+                        if phase != 'idle':
+                            port.write(CANCEL)
+                            frame = Frames()
+                            pending.clear()
+                        phase = 'idle'
+                    elif phase == 'idle':
+                        port.reset_input_buffer()
+                        pending.clear()
+                        port.write(b'\x00')
+                        phase, deadline = 'wake', now + .3
+                    elif now >= deadline:
+                        if phase == 'wake':
+                            port.write(WAKE)
+                            phase, deadline = 'trigger', now + .5
+                        else:
+                            port.write(TRIGGER)
+                            phase, deadline = 'reading', now + 6
                     data = port.read(max(1, min(port.in_waiting, 256)))
+                    if phase != 'reading':
+                        continue
+                    data = strip_ack(pending, data)
                     now = time.monotonic()
                     if gap and frame.started is not None and now-last >= gap:
                         events.put(('scan', frame.finish()))

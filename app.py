@@ -474,17 +474,19 @@ def main():
         app.pool.shutdown()
         app.store.db.close()
         return
-    if config.get('scanner_gpio_trigger', False):
+    if config.get('scanner_mode', 'uart') != 'uart' and config.get('scanner_gpio_trigger', False):
         trigger = ScannerTrigger(config.get('scanner_trigger_gpio', 26))
         app.set_trigger = trigger.set_active
     hardware = Hardware(config)
     for sig in (signal.SIGTERM, signal.SIGINT):
         signal.signal(sig, lambda *_: stop.set())
     if config.get('scanner_mode', 'uart') == 'uart':
-        target, source = uart_scanner, config
+        active = threading.Event()
+        app.set_trigger = lambda enabled: active.set() if enabled else active.clear()
+        target, arguments = uart_scanner, (config, events, stop, active)
     else:
-        target, source = usb_scanner, config['scanner']
-    worker = threading.Thread(target=target, args=(source, events, stop), daemon=True)
+        target, arguments = usb_scanner, (config['scanner'], events, stop)
+    worker = threading.Thread(target=target, args=arguments, daemon=True)
     interfaces = Interfaces(config, app.store, app.images.root)
     worker.start()
     dirty = False
