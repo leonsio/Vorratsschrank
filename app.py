@@ -7,6 +7,7 @@ import queue
 import signal
 import threading
 import time
+from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from datetime import date
@@ -178,9 +179,15 @@ class App:
         self.scan_completed = False
         self.status = 'Scanner verbinden …'
         self.pool = ThreadPoolExecutor(max_workers=1)
-        self.pending = set()
+        self.pending = {}
+        self.refresh_after_lookup = set()
         self.lookup_attempts = {}
         self.next_lookup = self.since
+        self.index_queue = deque()
+        self.indexing_product = None
+        self.index_total = None
+        self.inventory_query = ''
+        self.detail_lookup_message = ''
         self.screen, self.page = 'home', 0
         self.actions = None
         self.filter_category, self.scan_category = None, store.default_category()
@@ -249,9 +256,22 @@ class App:
     def lookup_complete(self, ean):
         return self.store.product(ean)['name'] != ean and self.images.cached(ean)
 
+    def start_indexing(self):
+        if self.indexing_product is not None or self.index_queue:
+            return
+        self.index_queue.extend(ean for ean, _ in self.store.items() if valid_ean(ean))
+        self.index_total = len(self.index_queue)
+
     def refresh_stock(self):
+        if self.pending:
+            return
+        if self.index_queue:
+            ean = self.index_queue.popleft()
+            if self.queue_lookup(ean, manual=True):
+                self.indexing_product = ean
+            return
         now = time.monotonic()
-        if now < self.next_lookup or self.pending:
+        if now < self.next_lookup:
             return
         self.next_lookup = now + LOOKUP_TICK
         products = sorted(self.store.items(), key=lambda item: self.lookup_attempts.get(item[0], -1))
@@ -270,7 +290,7 @@ class App:
     def queue_lookup(self, ean, scanned=False, manual=False, periodic=False):
         if not valid_ean(ean) or ean in self.pending:
             return False
-        if self.pending and not (scanned or manual):
+        if (self.pending or self.index_queue) and not (scanned or manual):
             return False
         if not (manual or periodic):
             if self.lookup_complete(ean) or time.monotonic() - self.lookup_attempts.get(ean, -300) < 300:
@@ -279,7 +299,7 @@ class App:
             if manual:
                 raise ValueError('Produktsuche ausgelastet. Bitte gleich erneut versuchen.')
             return False
-        self.pending.add(ean)
+        self.pending[ean] = manual
         future = self.pool.submit(self.images.lookup, ean, replace_image=manual)
 
         def done(task):
@@ -299,12 +319,20 @@ class App:
             self.status = data
         elif kind == 'product':
             ean, metadata = data
-            self.pending.discard(ean)
+            self.pending.pop(ean, None)
+            if ean == self.indexing_product:
+                self.indexing_product = None
             self.lookup_attempts[ean] = time.monotonic()
             if metadata:
                 self.store.save_metadata(ean, metadata)
             else:
                 self.store.revision += 1
+            if ean in self.refresh_after_lookup:
+                self.refresh_after_lookup.remove(ean)
+                self.queue_lookup(ean, manual=True)
+            elif self.screen == 'detail' and ean == self.selected[0]:
+                if self.detail_lookup_message == 'Produktsuche läuft …':
+                    self.detail_lookup_message = 'Suche abgeschlossen'
         elif kind == 'scan':
             code, started = data
             self.expire_scan()
@@ -357,9 +385,31 @@ class App:
             self.selected_category = category['id']
             self.go('category')
 
+    def set_inventory_query(self, value):
+        self.inventory_query, self.page = value, 0
+
+    def search_inventory(self):
+        self.open_editor('Bestand suchen', 'Name, Marke oder EAN', 'text', self.inventory_query,
+                         self.set_inventory_query, 80, save_label='Suchen')
+
+    def refresh_selected(self):
+        ean, _ = self.selected
+        if not valid_ean(ean):
+            self.detail_lookup_message = 'Ungültige EAN'
+            return
+        try:
+            if ean in self.pending and not self.pending[ean]:
+                self.refresh_after_lookup.add(ean)
+            else:
+                self.queue_lookup(ean, manual=True)
+            self.detail_lookup_message = 'Produktsuche läuft …'
+        except ValueError:
+            self.detail_lookup_message = 'Suche ausgelastet. Erneut versuchen.'
+
     def open_item(self, ean, category):
         self.inventory_page = self.page
         self.selected = ean, category
+        self.detail_lookup_message = ''
         self.queue_lookup(ean)
         self.go('detail')
 
@@ -400,6 +450,7 @@ class App:
         self.editor_error, self.shift = '', False
         self.replace_input = kind != 'text'
         self.editor_return = options.get('target', self.screen)
+        self.editor_save_label = options.get('save_label', 'Speichern')
         self.go('editor')
 
     def type_char(self, char):

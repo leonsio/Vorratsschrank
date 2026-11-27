@@ -116,13 +116,22 @@ class Screen:
 
     def inventory(self):
         app = self.app
-        items = [item for item in app.store.inventory()
-                 if app.filter_category is None or item['category_id'] == app.filter_category]
+        query = app.inventory_query.casefold()
+        items = [
+            item for item in app.store.inventory()
+            if (app.filter_category is None or item['category_id'] == app.filter_category)
+            and any(query in (item.get(field) or '').casefold() for field in ('name', 'brand', 'ean'))
+        ]
         self.header('Bestand', f'{sum(i["quantity"] for i in items)} Stück')
-        self.button((12, 75, 308, 122), app.category_name(app.filter_category) + '  ›',
-                    lambda: app.go('filter_categories'), BLUE, 18)
+        self.button((12, 75, 157, 122), app.category_name(app.filter_category),
+                    lambda: app.go('filter_categories'), BLUE, 14)
+        self.button((163, 75, 261 if query else 308, 122), app.inventory_query or 'Suchen',
+                    app.search_inventory, size=16)
+        if query:
+            self.button((267, 75, 308, 122), '×', lambda: app.set_inventory_query(''), size=20)
         if not items:
-            self.center(218, 'Hier ist noch nichts eingelagert.', size=17, color=MUTED)
+            message = 'Keine passenden Produkte.' if query else 'Hier ist noch nichts eingelagert.'
+            self.center(218, message, size=17, color=MUTED)
         page, pages, visible = app.paginate(items, 3)
         for index, item in enumerate(visible):
             y = 132 + index*77
@@ -151,7 +160,7 @@ class Screen:
         app = self.app
         ean, category = app.selected
         item = app.store.product(ean)
-        self.header('Produkt', app.category_name(category))
+        self.header('Produkt', app.detail_lookup_message or app.category_name(category))
         self.photo(ean, (12, 75, 104, 164))
         name_lines = wrap(item['name'], 20, max_lines=2, placeholder='…')
         for index, line in enumerate(name_lines):
@@ -171,7 +180,8 @@ class Screen:
         self.pages(page, pages, app.set_page, 265)
         self.button((12, 317, 155, 364), 'Name', app.edit_name, BLUE, 18)
         self.button((164, 317, 308, 364), 'MHD', lambda: app.go('lots'), BLUE, 18)
-        self.button((12, 372, 308, 416), 'Aus Bestand löschen', app.confirm_item, RED, 17)
+        self.button((12, 372, 155, 416), 'Daten aktualisieren', app.refresh_selected, BLUE, 13)
+        self.button((164, 372, 308, 416), 'Bestand löschen', app.confirm_item, RED, 14)
         self.back(app.return_inventory)
 
     def lots(self):
@@ -229,16 +239,21 @@ class Screen:
     def settings(self):
         app = self.app
         self.header('Einstellungen')
-        self.button((12, 74, 308, 127), 'Kategorien verwalten', lambda: app.go('categories'), BLUE, 19)
-        self.text(13, 141, 'Standardkategorie', 18, bold=True)
-        self.button((12, 165, 308, 213), app.category_name(app.store.default_category()) + '  ›',
-                    lambda: app.go('default_categories'), BLUE, 19)
-        self.text(13, 226, 'Scanner-Timeout', 18, bold=True)
-        self.button((12, 250, 308, 298), f'{app.scan_timeout} Sekunden',
-                    lambda: app.edit_timeout('scan_timeout', 'Scanner-Timeout'), size=20)
-        self.text(13, 311, 'Display-Timeout', 18, bold=True)
-        self.button((12, 335, 308, 383), f'{app.display_timeout} Sekunden',
-                    lambda: app.edit_timeout('display_timeout', 'Display-Timeout'), size=20)
+        self.button((12, 61, 308, 109), 'Kategorien verwalten', lambda: app.go('categories'), BLUE, 18)
+        self.button((12, 117, 308, 165), 'Standard: ' + app.category_name(app.store.default_category()),
+                    lambda: app.go('default_categories'), BLUE, 17)
+        self.button((12, 173, 308, 221), f'Scanner-Timeout · {app.scan_timeout} s',
+                    lambda: app.edit_timeout('scan_timeout', 'Scanner-Timeout'), size=17)
+        self.button((12, 229, 308, 277), f'Display-Timeout · {app.display_timeout} s',
+                    lambda: app.edit_timeout('display_timeout', 'Display-Timeout'), size=17)
+        self.button((12, 294, 308, 346), 'Indizierung starten', app.start_indexing, BLUE, 19)
+        remaining = len(app.index_queue) + (app.indexing_product is not None)
+        if remaining:
+            self.center(363, f'Indizierung: {app.index_total - remaining} / {app.index_total}', size=16, color=MUTED)
+        elif app.index_total:
+            self.center(363, f'{app.index_total} Produkte geprüft', size=16, color=MUTED)
+        elif app.index_total == 0:
+            self.center(363, 'Keine Produkte zum Prüfen', size=16, color=MUTED)
         self.back(lambda: app.go('home'))
 
     def confirm(self):
@@ -278,7 +293,7 @@ class Screen:
                 action = {'×': app.clear_input, '⌫': app.backspace}.get(key, lambda k=key: app.type_char(k))
                 self.button((x, y, x+96, y+52), key, action, size=23)
         self.button((12, 424, 154, 472), 'Abbrechen', app.editor_cancel, size=17)
-        self.button((164, 424, 308, 472), 'Speichern', app.save_editor, GREEN, 17)
+        self.button((164, 424, 308, 472), app.editor_save_label, app.save_editor, GREEN, 17)
 
     def render(self):
         if self.app.screen in ('scan_categories', 'filter_categories', 'categories', 'default_categories'):
