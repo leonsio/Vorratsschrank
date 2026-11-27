@@ -4,6 +4,7 @@ import json
 import logging
 import re
 from pathlib import Path
+from tempfile import NamedTemporaryFile
 from urllib.parse import urljoin, urlsplit
 
 import requests
@@ -13,6 +14,27 @@ from PIL import Image, ImageOps
 
 def text_value(value, limit=220):
     return ' '.join(value.split())[:limit] if isinstance(value, str) else ''
+
+
+def product_image(root, ean):
+    manual = root / (ean + '.manual.jpg')
+    return manual if manual.is_file() else root / (ean + '.jpg')
+
+
+def save_jpeg(data, target, formats=None):
+    with Image.open(io.BytesIO(data), formats=formats) as source:
+        if source.width * source.height > 12_000_000:
+            raise ValueError('Das Bild darf höchstens 12 Megapixel haben.')
+        image = ImageOps.exif_transpose(source).convert('RGB')
+        image.thumbnail((360, 360))
+        with NamedTemporaryFile(dir=target.parent, delete=False) as temporary:
+            path = Path(temporary.name)
+            try:
+                image.save(temporary, 'JPEG')
+                temporary.flush()
+                path.replace(target)
+            finally:
+                path.unlink(missing_ok=True)
 
 
 class Images:
@@ -35,24 +57,17 @@ class Images:
             return bytes(data)
 
     def cached(self, ean):
-        return (self.root / (ean + '.jpg')).is_file()
+        return product_image(self.root, ean).is_file()
 
     def cache_image(self, ean, urls, replace_image=False):
-        if self.cached(ean) and not replace_image:
-            return True
         target = self.root / (ean + '.jpg')
+        if product_image(self.root, ean) != target or (target.is_file() and not replace_image):
+            return True
         for url in urls:
             if not isinstance(url, str) or urlsplit(url).scheme != 'https':
                 continue
             try:
-                with Image.open(io.BytesIO(self.download(url, 4_000_000))) as image:
-                    if image.width * image.height > 12_000_000:
-                        continue
-                    image = ImageOps.exif_transpose(image).convert('RGB')
-                    image.thumbnail((360, 360))
-                    temporary = target.with_suffix('.tmp')
-                    image.save(temporary, 'JPEG')
-                    temporary.replace(target)
+                save_jpeg(self.download(url, 4_000_000), target)
                 return True
             except (requests.RequestException, ValueError, OSError, Image.DecompressionBombError) as error:
                 logging.info('Produktbild nicht abrufbar: %s', error)

@@ -7,6 +7,7 @@ from concurrent.futures import Future, TimeoutError
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlsplit
 
+from images import product_image
 from store import valid_ean
 
 
@@ -37,7 +38,7 @@ class Rest:
                     self.reply(service.inventory, 'application/json; charset=utf-8', 'no-store')
                 elif image and valid_ean(code := path[len('/api/v1/images/'):-4]):
                     try:
-                        data = (images / (code + '.jpg')).read_bytes()
+                        data = product_image(images, code).read_bytes()
                     except FileNotFoundError:
                         self.send_error(404)
                     else:
@@ -209,9 +210,13 @@ class Interfaces:
         for item in items:
             totals[item['category_id']] += item['quantity']
             ean = item['ean']
-            image = self.images / (ean + '.jpg')
-            item['image_path'] = '/api/v1/images/' + image.name if image.is_file() else None
-            item['image_version'] = str(image.stat().st_mtime_ns) if item['image_path'] else None
+            image = product_image(self.images, ean)
+            try:
+                version = image.stat().st_mtime_ns
+            except FileNotFoundError:
+                version = None
+            item['image_path'] = f'/api/v1/images/{ean}.jpg' if version is not None else None
+            item['image_version'] = str(version) if version is not None else None
         categories = self.store.categories()
         for category in categories:
             category['quantity'] = totals[category['id']]

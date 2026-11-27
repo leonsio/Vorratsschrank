@@ -2,20 +2,34 @@
 import argparse
 import base64
 import csv
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
+from datetime import date
+from email import policy
+from email.parser import BytesParser
 from html import escape
 from http.server import BaseHTTPRequestHandler, HTTPServer
 import io
 import json
+import logging
 from pathlib import Path
 import re
 import secrets
 import sqlite3
 import subprocess
+import time
 from tempfile import NamedTemporaryFile
 from urllib.parse import parse_qs, urlsplit
 
+from PIL import Image
+
+from images import Images, product_image, save_jpeg
 from inventory_api import apply_inventory_action
-from store import Store
+from store import Store, valid_ean
+
+
+PRODUCT = re.compile(r'/produkt/([0-9]{8,14})/([0-9]{1,19})(/loeschen|/bild)?')
+IMAGE_LIMIT = 4_000_000
 
 
 FIELDS = {
@@ -63,6 +77,16 @@ button,.button{border:1px solid #1b654e;background:#1b654e;color:#fff;cursor:poi
 .error{background:#f9e4de}table{width:100%;border-collapse:collapse}
 td,th{text-align:left;border-bottom:1px solid #e2e9e3;padding:10px 4px}
 td:first-child{font-family:monospace}p{line-height:1.5}.muted{color:#48635a}
+.photo{width:144px;height:144px;object-fit:contain;border-radius:12px;background:#f0f4ef}
+.product-head{display:flex;gap:20px;align-items:center;flex-wrap:wrap}
+.product-head h1{overflow-wrap:anywhere}.product-head p{margin:0}
+.product-meta{display:grid;grid-template-columns:max-content 1fr;gap:8px 16px}
+dd{margin:0;overflow-wrap:anywhere}dt{font-weight:600}
+.editor{display:grid;gap:14px}.editor button{justify-self:start}
+.lot{padding:14px 0;border-top:1px solid #d9e4db}
+.lot h3{margin:0 0 8px;font-size:1rem}
+.danger{background:#962e25;border-color:#962e25}.danger-link{color:#962e25}
+@media(max-width:520px){nav,main{padding:16px}section{padding:16px}.product-meta{grid-template-columns:1fr;gap:4px}dd{margin-bottom:10px}}
 """
 
 
@@ -119,7 +143,7 @@ class Admin(BaseHTTPRequestHandler):
         self.send_header('Content-Length', str(len(body)))
         self.send_header('Cache-Control', 'no-store')
         self.send_header('X-Content-Type-Options', 'nosniff')
-        self.send_header('Content-Security-Policy', "default-src 'none'; style-src 'self'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'")
+        self.send_header('Content-Security-Policy', "default-src 'none'; style-src 'self'; img-src 'self'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'")
         for key, value in headers:
             self.send_header(key, value)
         self.end_headers()
@@ -134,6 +158,7 @@ class Admin(BaseHTTPRequestHandler):
         return False
 
     def page(self, title, content, status=200):
+        title = escape(title)
         self.reply(status, f"""<!doctype html><html lang="de"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>{title} · Barcode-Vorrat</title><link rel="stylesheet" href="/style.css"></head>
@@ -146,7 +171,8 @@ class Admin(BaseHTTPRequestHandler):
         visible = [item for item in items if any(query.casefold() in item[key].casefold()
                                                 for key in ('ean', 'name', 'category'))]
         rows = ''.join(
-            f'<tr><td>{escape(item["ean"])}</td><td>{escape(item["name"])}</td>'
+            f'<tr><td>{escape(item["ean"])}</td><td><a href="/produkt/{escape(item["ean"])}/{item["category_id"]}">'
+            f'{escape(item["name"])}</a></td>'
             f'<td>{escape(item["category"])}</td><td>{item["quantity"]}</td></tr>'
             for item in visible
         )
@@ -195,6 +221,88 @@ class Admin(BaseHTTPRequestHandler):
 <form method="post" action="/einstellungen">{self.csrf}<div class="grid">{fields}</div>
 <p><button>Einstellungen speichern</button></p></form></section>""", 400 if error else 200)
 
+    def product_form(self, action, fields, *, multipart=False):
+        enctype = ' enctype="multipart/form-data"' if multipart else ''
+        return (f'<form class="actions" method="post" action="{self.product_url}"{enctype}>'
+                f'{self.csrf}<input type="hidden" name="action" value="{action}">{fields}</form>')
+
+    def find_product(self, ean, category):
+        store = self.server.store
+        lots = store.lots(ean, category)
+        if not lots:
+            self.page('Bestandseintrag nicht gefunden', '<a href="/">Zum Bestand</a>', 404)
+            return None
+        return store.product(ean), lots
+
+    def detail(self, ean, category, notice='', error=False, confirm=False):
+        entry = self.find_product(ean, category)
+        if entry is None:
+            return
+        item, lots = entry
+        self.product_url = f'/produkt/{ean}/{category}'
+        store = self.server.store
+        categories = store.categories()
+        label = escape(next((c['name'] for c in categories if c['id'] == category), ''))
+        name = escape(item['name'])
+        if confirm:
+            button = self.product_form('delete', '<button class="danger">Bestand endgültig löschen</button>')
+            self.page('Bestand löschen', f'<section><p>„{name}“ vollständig aus „{label}“ entfernen?</p>'
+                      f'{button}<p><a href="{self.product_url}">Abbrechen</a></p></section>')
+            return
+        image = product_image(self.server.image_root, ean)
+        photo = (f'<img class="photo" src="{self.product_url}/bild" alt="Produktbild">'
+                 if image.is_file() else '')
+        info = ''.join(f'<dt>{label}</dt><dd>{escape(str(item[key]))}</dd>' for key, label in (
+            ('brand', 'Marke'), ('package_size', 'Packung'), ('nutriscore', 'Nutri-Score'),
+            ('product_categories', 'Produktgruppen'), ('ingredients', 'Zutaten'), ('source', 'Quelle'),
+        ) if item.get(key))
+        target_options = ''.join(f'<option value="{c["id"]}">{escape(c["name"])}</option>'
+                                 for c in categories if c['id'] != category)
+        move = self.product_form('move', f'<label>Zielkategorie<select name="target" required>{target_options}'
+                                 '</select></label><button>Verschieben</button>') if target_options else ''
+        lot_forms = ''.join(self.lot_editor(lot) for lot in lots)
+        adjust = self.product_form('in', '<button>+1 Stück</button>') + self.product_form('out', '<button>−1 Stück</button>')
+        rename = self.product_form('rename', f'<label>Eigener Name<input name="name" maxlength="120" '
+                                   f'value="{escape(store.custom_name(ean) or "")}" placeholder="{name}"></label>'
+                                   '<button>Name speichern</button>')
+        shelf = self.product_form('shelf', '<label>Typische Haltbarkeit in Tagen<input name="days" type="number" '
+                                  f'min="1" max="36500" value="{escape(str(item.get("shelf_life_days") or ""))}"></label>'
+                                  '<button>Haltbarkeit speichern</button>')
+        upload = self.product_form('image', '<label>Bilddatei<input type="file" name="photo" '
+                                   'accept="image/jpeg,image/png,image/webp" required></label><button>Bild hochladen</button>',
+                                   multipart=True)
+        future = self.server.lookups.get(ean)
+        if future:
+            lookup_status = future.result() if future.done() else 'Produktsuche läuft …'
+        else:
+            lookup_status = ''
+        refresh = self.product_form('refresh', '<button>Produktdaten aktualisieren</button>')
+        self.page(item['name'], f"""{self.notice(notice, error)}
+<p><a href="/">← Zum Bestand</a></p>
+<section class="product-head">{photo}<div><h2>{label}</h2><p>Barcode {ean} · {sum(lot['quantity'] for lot in lots)} Stück</p></div></section>
+<div class="grid">
+<section><h2>Bestand &amp; MHD</h2><div class="actions">{adjust}</div>{lot_forms}
+<div class="editor">{move}<a class="danger-link" href="{self.product_url}/loeschen">Bestand löschen</a></div></section>
+<section><h2>Produktdaten</h2><dl class="product-meta">{info}</dl><div class="editor">{rename}{shelf}{refresh}</div>
+<p class="muted" role="status">{escape(lookup_status)}</p>
+{f'<a href="{self.product_url}">Status aktualisieren</a>' if future and not future.done() else ''}</section>
+</div>
+<section><h2>Produktbild</h2><p class="muted">JPEG, PNG oder WebP bis 4 MB. Eigene Bilder bleiben bei der Online-Suche erhalten.</p>{upload}</section>
+""", 400 if error else 200)
+
+    def lot_editor(self, lot):
+        amount = lot['quantity']
+        best_before = lot['best_before']
+        value = escape(best_before or '')
+        label = date.fromisoformat(best_before).strftime('%d.%m.%Y') if best_before else 'Ohne MHD'
+        hidden = f'<input type="hidden" name="old" value="{value}">'
+        quantity = self.product_form('quantity', hidden + f'<input type="hidden" name="current" value="{amount}">'
+                                     f'<label>Menge<input type="number" name="quantity" min="0" max="999999" '
+                                     f'value="{amount}" required></label><button>Menge speichern</button>')
+        expiry = self.product_form('date', hidden + f'<label>Neues MHD für ein Stück<input type="date" '
+                                   f'name="best_before" value="{value}"></label><button>MHD speichern</button>')
+        return f'<div class="lot editor"><h3>{label} · {amount} Stück</h3>{quantity}{expiry}</div>'
+
     def do_GET(self):
         if not self.authorized():
             return
@@ -202,6 +310,20 @@ class Admin(BaseHTTPRequestHandler):
         if url.path == '/':
             query = parse_qs(url.query)
             self.stock(query.get('q', [''])[0][:120], 'Buchung gespeichert.' if 'gebucht' in query else '')
+        elif match := PRODUCT.fullmatch(url.path):
+            ean, category, view = match.groups()
+            if not valid_ean(ean) or int(category) > 2**63 - 1:
+                self.page('Bestandseintrag nicht gefunden', '', 404)
+            elif view == '/bild':
+                try:
+                    data = product_image(self.server.image_root, ean).read_bytes()
+                except FileNotFoundError:
+                    self.page('Bild nicht gefunden', '', 404)
+                else:
+                    self.reply(200, data, 'image/jpeg')
+            else:
+                self.detail(ean, int(category), 'Änderung gespeichert.' if url.query == 'gespeichert=1' else '',
+                            confirm=view == '/loeschen')
         elif url.path == '/geraet':
             sent = 'Änderung gespeichert. Der Dienstneustart wurde angefordert.' if url.query == 'gesendet=1' else ''
             self.device(sent)
@@ -220,25 +342,115 @@ class Admin(BaseHTTPRequestHandler):
     def do_POST(self):
         if not self.authorized():
             return
-        length = self.headers.get('Content-Length', '')
-        if (self.headers.get_content_type() != 'application/x-www-form-urlencoded'
-                or not re.fullmatch(r'[0-9]{1,5}', length) or int(length) > 8192):
-            self.page('Ungültige Anfrage', '', 400)
-            return
+        upload = None
         try:
-            form = parse_qs(self.rfile.read(int(length)).decode(), max_num_fields=32)
-        except ValueError:
-            self.page('Ungültige Anfrage', '', 400)
+            content_type = self.headers.get_content_type()
+            length = self.headers.get('Content-Length', '')
+            if not re.fullmatch(r'[0-9]{1,7}', length):
+                raise ValueError()
+            size = int(length)
+            if content_type == 'application/x-www-form-urlencoded' and size <= 8192:
+                form = parse_qs(self.rfile.read(size).decode(), max_num_fields=32)
+            elif (content_type == 'multipart/form-data' and size <= IMAGE_LIMIT + 8192
+                  and PRODUCT.fullmatch(self.path)):
+                form, upload = self.read_upload(size)
+            else:
+                raise ValueError()
+        except (OSError, ValueError):
+            self.page('Ungültige Anfrage', '<p>Bilddateien dürfen bis zu 4 MB groß sein.</p>', 400)
             return
         if not secrets.compare_digest(form.get('csrf', [''])[0].encode(), self.server.csrf.encode()):
             self.page('Anfrage abgelehnt', '<p>Bitte die Seite neu laden.</p>', 403)
             return
         if self.path == '/buchen':
             self.book(form)
+        elif match := PRODUCT.fullmatch(self.path):
+            ean, category, extra = match.groups()
+            if extra or not valid_ean(ean) or int(category) > 2**63 - 1:
+                self.page('Bestandseintrag nicht gefunden', '', 404)
+            else:
+                self.edit_product(ean, int(category), form, upload)
         elif self.path in ('/einstellungen', '/neustart'):
             self.apply_settings(form)
         else:
             self.page('Seite nicht gefunden', '', 404)
+
+    def read_upload(self, size):
+        boundary = self.headers.get_boundary()
+        if not boundary or not re.fullmatch(r"[A-Za-z0-9'()+_,./:=?-]{1,70}", boundary):
+            raise ValueError()
+        message = BytesParser(policy=policy.default).parsebytes(
+            f'Content-Type: multipart/form-data; boundary="{boundary}"\r\n\r\n'.encode() + self.rfile.read(size))
+        parts = list(message.iter_parts())
+        if message.defects or len(parts) != 3:
+            raise ValueError()
+        form, photo = {}, None
+        for part in parts:
+            name = part.get_param('name', header='content-disposition')
+            data = part.get_payload(decode=True)
+            if name in ('csrf', 'action') and name not in form and isinstance(data, bytes) and len(data) <= 128:
+                form[name] = [data.decode()]
+            elif name == 'photo' and photo is None and isinstance(data, bytes) and 0 < len(data) <= IMAGE_LIMIT:
+                photo = data
+            else:
+                raise ValueError()
+        return form, photo
+
+    def edit_product(self, ean, category, form, upload):
+        store = self.server.store
+        if self.find_product(ean, category) is None:
+            return
+
+        def field(key):
+            return form.get(key, [''])[0]
+
+        action = field('action')
+        target = category
+        try:
+            if action == 'quantity':
+                old = date.fromisoformat(field('old')).isoformat() if field('old') else None
+                store.set_lot_quantity(ean, category, old, int(field('current')), int(field('quantity')))
+            elif action == 'shelf':
+                store.edit_product(ean, 'shelf_life_days', int(field('days')) if field('days') else None)
+            elif action == 'image':
+                if not upload:
+                    raise ValueError('Bitte eine Bilddatei auswählen.')
+                try:
+                    save_jpeg(upload, self.server.image_root / (ean + '.manual.jpg'), ['JPEG', 'PNG', 'WEBP'])
+                except (OSError, Image.DecompressionBombError) as exc:
+                    raise ValueError('Bitte ein gültiges JPEG-, PNG- oder WebP-Bild auswählen.') from exc
+                store.save_setting('web_image_revision', time.time_ns())
+            elif action == 'refresh':
+                self.start_lookup(ean)
+            elif action in ('in', 'out', 'delete', 'rename', 'date', 'move'):
+                payload = dict(action=action, code=ean, category_id=category, name=field('name'),
+                               old=field('old') or None, best_before=field('best_before') or None)
+                if action == 'move':
+                    target = int(field('target'))
+                    payload['target_category_id'] = target
+                apply_inventory_action(store, defer_lookup, payload)
+            else:
+                raise ValueError('Unbekannte Aktion.')
+        except (ValueError, OverflowError) as exc:
+            self.detail(ean, category, str(exc), True)
+            return
+        except sqlite3.Error:
+            self.detail(ean, category, 'Änderung konnte nicht gespeichert werden. Bitte erneut versuchen.', True)
+            return
+        location = f'/produkt/{ean}/{target}?gespeichert=1' if store.lots(ean, target) else '/'
+        self.reply(303, headers=[('Location', location)])
+
+    def start_lookup(self, ean):
+        server = self.server
+        pending = server.lookups
+        if ean in pending and not pending[ean].done():
+            return
+        if sum(not task.done() for task in pending.values()) >= 8:
+            raise ValueError('Produktsuche ausgelastet. Bitte gleich erneut versuchen.')
+        if len(pending) >= 64:
+            pending.pop(next(code for code, task in pending.items() if task.done()))
+        pending[ean] = server.pool.submit(refresh_product, server.db_path, server.image_root,
+                                          load_config(server.config_path), ean)
 
     def book(self, form):
         try:
@@ -288,6 +500,24 @@ def defer_lookup(ean, *, scanned=False):
     return False
 
 
+def refresh_product(db_path, image_root, config, ean):
+    try:
+        images = Images(image_root, config.get('lookup_contact', ''), config.get('shop_lookup', True))
+        with closing(images.session):
+            metadata = images.lookup(ean, replace_image=True)
+        store = Store(db_path)
+        with closing(store.db):
+            if metadata:
+                store.save_metadata(ean, metadata)
+            store.save_setting('web_image_revision', time.time_ns())
+        if metadata or product_image(image_root, ean).is_file():
+            return 'Produktsuche abgeschlossen.'
+        return 'Keine Produktdaten oder Bilder gefunden.'
+    except Exception:
+        logging.exception('Web-Produktsuche fehlgeschlagen')
+        return 'Produktsuche fehlgeschlagen. Bitte erneut versuchen.'
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('--config', type=Path, required=True)
@@ -302,12 +532,17 @@ def main():
         parser.error('Das Admin-Passwort muss mindestens 16 Zeichen haben.')
     data = Path(config.get('data_dir', '/var/lib/barcode-vorrat'))
     data.mkdir(parents=True, exist_ok=True)
-    with HTTPServer((args.host, args.port), Admin) as server:
+    with HTTPServer((args.host, args.port), Admin) as server, ThreadPoolExecutor(max_workers=1) as pool:
+        server.pool = pool
+        server.lookups = {}
+        server.image_root = data / 'images'
+        server.image_root.mkdir(exist_ok=True)
+        server.db_path = data / 'inventory.sqlite3'
         server.config_path = args.config
         server.settings = args.settings
         server.csrf = secrets.token_urlsafe()
         server.authorization = b'Basic ' + base64.b64encode(f'admin:{password}'.encode())
-        server.store = Store(data / 'inventory.sqlite3')
+        server.store = Store(server.db_path)
         try:
             server.serve_forever()
         finally:

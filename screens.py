@@ -1,6 +1,7 @@
 from functools import lru_cache
 from textwrap import wrap
 
+from images import product_image
 from PIL import Image, ImageDraw, ImageFont
 
 
@@ -75,7 +76,7 @@ class Screen:
 
     def photo(self, ean, box, placeholder=True):
         x, y, right, bottom = box
-        path = self.app.images.root / (ean + '.jpg')
+        path = product_image(self.app.images.root, ean)
         try:
             picture = thumbnail(path, (right-x-6, bottom-y-6), path.stat().st_mtime_ns)
             self.box(box)

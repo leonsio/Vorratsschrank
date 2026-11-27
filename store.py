@@ -139,6 +139,20 @@ class Store:
             WHERE ean=? AND category_id=? ORDER BY stock.best_before='', stock.best_before
         """, (ean, category_id))]
 
+    def set_lot_quantity(self, ean, category_id, best_before, current, quantity):
+        if type(quantity) is not int or not 0 <= quantity <= 999999:
+            raise ValueError('Eine Menge von 0 bis 999999 eingeben.')
+        key = (ean, category_id, best_before or '')
+        condition = ' WHERE ean=? AND category_id=? AND best_before=? AND quantity=?'
+        with self.db:
+            if quantity:
+                result = self.db.execute('UPDATE stock SET quantity=?' + condition, (quantity, *key, current))
+            else:
+                result = self.db.execute('DELETE FROM stock' + condition, (*key, current))
+            if not result.rowcount:
+                raise ValueError('Der Bestand hat sich geändert. Bitte die aktuelle Menge prüfen.')
+        self.revision += 1
+
     def set_best_before(self, ean, category_id, old, new):
         if new:
             new = date.fromisoformat(new).isoformat()
@@ -170,6 +184,7 @@ class Store:
 
     def save_metadata(self, ean, metadata):
         with self.db:
+            self.db.execute('BEGIN IMMEDIATE')
             row = self.db.execute('SELECT metadata FROM products WHERE ean=?', (ean,)).fetchone()
             metadata = {**(json.loads(row['metadata']) if row else {}), **metadata}
             self.db.execute('INSERT INTO products(ean, metadata) VALUES (?, ?) ON CONFLICT(ean) '
@@ -184,6 +199,10 @@ class Store:
         with self.db:
             self.db.execute(f'UPDATE products SET {field}=? WHERE ean=?', (value, ean))
         self.revision += 1
+
+    def custom_name(self, ean):
+        row = self.db.execute('SELECT custom_name FROM products WHERE ean=?', (ean,)).fetchone()
+        return row[0] if row else None
 
     def product(self, ean, row=None):
         if row is None:

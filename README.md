@@ -52,6 +52,14 @@ einrichten.
   manuelle Ein- und Ausbuchungen mit Kategorie und optionalem MHD und
   exportiert den gesamten Bestand als CSV.
   Die Weboberfläche und das Touchdisplay verwenden dieselbe SQLite-Datenbank.
+- Ein Klick auf den Produktnamen öffnet die **Detailansicht**. Dort kannst du
+  Produktdaten ansehen und neu abrufen, Mengen pro MHD ändern, einzelne Stücke
+  umbuchen und den Eintrag in eine andere Kategorie verschieben oder löschen.
+  Der eigene Produktname und die typische Haltbarkeit gelten für alle Kategorien
+  dieses Barcodes.
+- Unter **Produktbild** kannst du ein JPEG, PNG oder WebP bis 4 MB und
+  12 Megapixel hochladen. Das eigene Bild erscheint auch am Pi und in Home
+  Assistant und hat Vorrang vor online gefundenen Bildern.
 - **Gerät** zeigt den Status des Scanner-Dienstes und verwaltet UART, Display
   und Touch. Speichern übernimmt die Werte über einen Neustart des
   Scanner-Dienstes. Der separate Webdienst bleibt erreichbar.
