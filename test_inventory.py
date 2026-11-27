@@ -64,7 +64,7 @@ class InventoryUpgradeTests(unittest.TestCase):
         self.assertEqual(store.categories()[1]['name'], 'Q')
         app.tap(160, 440)   # Einstellungen
         app.tap(160, 440)   # Hauptmenü
-        app.tap(160, 160)   # Check-in
+        app.tap(160, 108)   # Check-in
         app.tap(160, 102)   # Kategorie wählen
         app.tap(160, 200)   # Q
         app.handle('scan', (']d2010' + EAN + '15270214', app.since))
@@ -95,7 +95,7 @@ class InventoryUpgradeTests(unittest.TestCase):
         self.assertEqual(self.setup_store().default_category(), category)
 
         app.tap(160, 440)
-        app.tap(160, 160)  # Check-in
+        app.tap(160, 108)  # Check-in
         self.assertEqual(app.scan_category, category)
         app.handle('scan', (EAN, app.since))
         self.assertEqual(store.inventory()[0]['category_id'], category)
@@ -103,7 +103,7 @@ class InventoryUpgradeTests(unittest.TestCase):
         app.tap(160, 148)  # Ohne Kategorie
         self.assertEqual(app.scan_category, 1)
         app.tap(160, 440)
-        app.tap(160, 300)  # Check-out beginnt wieder in Keller
+        app.tap(160, 212)  # Check-out beginnt wieder in Keller
         self.assertEqual(app.scan_category, category)
         app.handle('scan', (EAN, app.since))
         self.assertEqual(store.items(), [])

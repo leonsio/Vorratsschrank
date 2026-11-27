@@ -32,7 +32,7 @@ class InventoryTests(unittest.TestCase):
             app = App(Store(Path(t)/'db'), Images(Path(t)/'images'), queue.Queue())
             app.handle('scan', (EAN, 1e20))
             self.assertEqual(app.store.items(), [])
-            app.tap(160, 170)
+            app.tap(160, 108)
             app.handle('scan', (EAN, 0))
             self.assertEqual(app.store.items(), [])
             app.store.save_metadata(EAN, {'source': 'Test', 'name': 'Testprodukt'})
@@ -56,11 +56,11 @@ class InventoryTests(unittest.TestCase):
             self.addCleanup(app.store.db.close)
             self.addCleanup(app.pool.shutdown)
             with patch('app.time.monotonic', return_value=100):
-                app.tap(160, 170)
+                app.tap(160, 108)
                 trigger.assert_called_once_with(True)
                 app.tap(160, 440)
                 trigger.assert_called_with(False)
-                app.tap(160, 300)
+                app.tap(160, 212)
                 trigger.assert_called_with(True)
             with patch('app.time.monotonic', return_value=159.99):
                 self.assertFalse(app.expire_scan())
@@ -78,7 +78,7 @@ class InventoryTests(unittest.TestCase):
             self.addCleanup(app.store.db.close)
             self.addCleanup(app.pool.shutdown)
             with patch('app.time.monotonic', return_value=100):
-                app.tap(160, 170)
+                app.tap(160, 108)
                 app.handle('scan', ('invalid', 100))
                 trigger.assert_called_with(False)
             with patch('app.time.monotonic', return_value=100.75):
@@ -95,7 +95,7 @@ class InventoryTests(unittest.TestCase):
             trigger = Mock()
             with patch('app.time.monotonic', return_value=100):
                 app = App(Store(Path(t)/'db'), Images(Path(t)/'images'), queue.Queue(), trigger)
-                app.tap(160, 170)
+                app.tap(160, 108)
             self.addCleanup(app.store.db.close)
             self.addCleanup(app.pool.shutdown)
             with patch('app.time.monotonic', return_value=150):
@@ -106,7 +106,7 @@ class InventoryTests(unittest.TestCase):
             with patch('app.time.monotonic', return_value=210):
                 self.assertTrue(app.expire_scan())
                 self.assertTrue(app.expire_display())
-                app.tap(160, 170)
+                app.tap(160, 108)
                 self.assertFalse(app.display_sleeping)
                 self.assertIsNone(app.mode)
                 trigger.assert_called_with(False)

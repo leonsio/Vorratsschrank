@@ -89,17 +89,16 @@ class Screen:
 
     def home(self):
         app = self.app
-        self.header('Vorrat', app.status)
-        total = sum(q for _, q in app.store.items())
-        self.text(12, 83, f'{total} Stück im Vorrat', 18, MUTED)
-        self.button((12, 117, 308, 201), 'Check-in', lambda: app.start_scan('in'), GREEN, 26)
-        self.button((12, 215, 308, 311), 'Check-out', lambda: app.start_scan('out'), RED, 26)
-        self.button((12, 326, 308, 394), 'Verwaltung', lambda: app.go('inventory'), BLUE, 23)
-        self.button((12, 408, 308, 472), 'Einstellungen', lambda: app.go('settings'), size=22)
+        self.header('Vorrat')
+        self.button((12, 59, 308, 156), 'Check-in', lambda: app.start_scan('in'), GREEN, 30)
+        self.button((12, 164, 308, 261), 'Check-out', lambda: app.start_scan('out'), RED, 30)
+        self.button((12, 269, 308, 366), 'Verwaltung', lambda: app.go('inventory'), BLUE, 27)
+        self.button((12, 374, 308, 471), 'Einstellungen', lambda: app.go('settings'), size=27)
 
     def scan(self):
         app = self.app
-        self.header('Check-in' if app.mode == 'in' else 'Check-out', app.status)
+        status = '' if app.status in ('UART-Scanner bereit', 'Scanner bereit') else app.status
+        self.header('Check-in' if app.mode == 'in' else 'Check-out', status)
         self.button((12, 79, 308, 129), app.category_name(app.scan_category) + '  ›',
                     lambda: app.go('scan_categories'), BLUE, 19)
         if app.ean:
