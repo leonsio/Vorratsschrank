@@ -62,6 +62,44 @@ class ProductLookupTests(unittest.TestCase):
         self.assertEqual(result['ingredients'], 'Seetang, Salz')
         self.assertTrue(self.image.is_file())
 
+    def test_shop_search_prefers_ean13_and_retries_upc_after_unverified_links(self):
+        upc = '084909011725'
+        calls = []
+
+        def page(url):
+            calls.append(url)
+            if 'idealo.de' in url and url.endswith('0' + upc):
+                return html('<a href="/preisvergleich/OffersOfProduct/123.html">Other</a>')
+            if 'idealo.de' in url and url.endswith('=' + upc):
+                return html('<div data-ean="' + upc + '"><h2>Sesam</h2>'
+                            '<img src="' + PHOTO + '"></div>')
+            return html('')
+
+        with patch.object(self.images, 'page', side_effect=page), \
+                patch.object(self.images, 'download', return_value=jpeg()):
+            data, saved = self.images.shop_lookup(upc)
+        self.assertTrue(saved)
+        self.assertEqual(data['name'], 'Sesam')
+        self.assertTrue(calls[0].endswith('0' + upc))
+        self.assertTrue(calls[2].endswith('=' + upc))
+        self.assertTrue((self.images.root / (upc + '.jpg')).is_file())
+
+    def test_shop_search_stops_on_forbidden(self):
+        upc = '084909011725'
+        calls = []
+
+        def page(url):
+            calls.append(url)
+            response = requests.Response()
+            response.status_code = 403
+            raise requests.HTTPError(response=response)
+
+        with patch.object(self.images, 'page', side_effect=page), \
+                patch.object(self.images, 'shopify_products', return_value=[]):
+            self.images.shop_lookup(upc)
+        self.assertEqual(len(calls), 4)
+        self.assertTrue(all(url.endswith('0' + upc) for url in calls))
+
     def test_shopify_uses_upc_and_checks_variant_barcode(self):
         upc = '084909011725'
 

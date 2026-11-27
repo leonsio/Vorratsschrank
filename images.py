@@ -298,72 +298,64 @@ class Images:
         need_image = not self.cached(ean) or (
             replace_image and not (self.root / (ean + '.manual.jpg')).is_file())
         for source, host, search in shops:
-            search_url = host + search + ean
-            logging.info('EAN %s: %s Suche %s', ean, source, search_url)
             started = time.monotonic()
-            try:
+            for code in self.search_codes(ean):
+                if time.monotonic() - started > 20:
+                    logging.info('EAN %s: %s Zeitlimit, nächste Quelle', ean, source)
+                    break
+                search_url = host + search + code
+                logging.info('EAN %s: %s Suche (Suchcode %s) %s', ean, source, code, search_url)
                 try:
                     soup = self.page(search_url)
+                    direct = source == 'Tavato'
+                    links = [] if direct else list(dict.fromkeys(
+                        link for a in soup.select('a[href]')
+                        if (link := self.shop_link(host, source, a['href']))))
+                    logging.info('EAN %s: %s %d Produktlinks gefunden', ean, source, len(links))
+                    for link, document in [(search_url, soup)] + [(link, None) for link in links[:2]]:
+                        if time.monotonic() - started > 20:
+                            logging.info('EAN %s: %s Zeitlimit, nächste Quelle', ean, source)
+                            break
+                        try:
+                            detail = direct or document is None
+                            if document is None:
+                                document = self.page(link)
+                            for product in self.verified_products(document, ean, detail):
+                                name = self.name_value(product.get('name'))
+                                if not name:
+                                    continue
+                                images = product.get('image') or []
+                                if isinstance(images, (str, dict)):
+                                    images = [images]
+                                if not isinstance(images, list):
+                                    images = []
+                                urls = [(i.get('url') or i.get('contentUrl')) if isinstance(i, dict) else i
+                                        for i in images[:5]]
+                                urls = [urljoin(link, u) for u in urls if isinstance(u, str) and u]
+                                brand = product.get('brand')
+                                result = dict(name=name, source=source, source_url=link,
+                                              name_source=source, name_source_url=link,
+                                              brand=text_value(brand.get('name') if isinstance(brand, dict) else brand))
+                                result = {key: value for key, value in result.items() if value}
+                                logging.info('EAN %s: %s verifizierter Treffer %s (%s)', ean, source, name, link)
+                                if not fallback:
+                                    fallback = result
+                                if not need_image:
+                                    return fallback, False
+                                image_url = self.cache_image(ean, urls, replace_image)
+                                if image_url:
+                                    return {**result, **fallback,
+                                            **self.image_metadata(source, link, image_url)}, True
+                        except (requests.RequestException, ValueError, TypeError) as error:
+                            logging.info('EAN %s: %s Produktseite %s nicht verfügbar: %s',
+                                         ean, source, link, error)
                 except requests.HTTPError as error:
-                    variants = self.search_codes(ean)
-                    if (source != 'Tavato' or len(variants) < 2 or error.response is None
-                            or error.response.status_code != 404):
-                        raise
-                    search_url = host + search + variants[1]
-                    logging.info('EAN %s: %s alternative GTIN %s', ean, source, search_url)
-                    soup = self.page(search_url)
-                direct = source == 'Tavato'
-                links = [] if direct else list(dict.fromkeys(
-                    link for a in soup.select('a[href]')
-                    if (link := self.shop_link(host, source, a['href']))))
-                if not direct and not links and len(self.search_codes(ean)) > 1 and time.monotonic() - started < 10:
-                    if not list(self.verified_products(soup, ean)):
-                        search_url = host + search + self.search_codes(ean)[1]
-                        logging.info('EAN %s: %s alternative GTIN %s', ean, source, search_url)
-                        soup = self.page(search_url)
-                        links = list(dict.fromkeys(
-                            link for a in soup.select('a[href]')
-                            if (link := self.shop_link(host, source, a['href']))))
-                logging.info('EAN %s: %s %d Produktlinks gefunden', ean, source, len(links))
-                for link, document in [(search_url, soup)] + [(link, None) for link in links[:2]]:
-                    if time.monotonic() - started > 20:
-                        logging.info('EAN %s: %s Zeitlimit, nächste Quelle', ean, source)
+                    logging.info('EAN %s: %s-Suche nicht verfügbar: %s', ean, source, error)
+                    status = error.response.status_code if error.response is not None else None
+                    if status in (401, 403, 429):
                         break
-                    try:
-                        detail = direct or document is None
-                        if document is None:
-                            document = self.page(link)
-                        for product in self.verified_products(document, ean, detail):
-                            name = self.name_value(product.get('name'))
-                            if not name:
-                                continue
-                            images = product.get('image') or []
-                            if isinstance(images, (str, dict)):
-                                images = [images]
-                            if not isinstance(images, list):
-                                images = []
-                            urls = [(i.get('url') or i.get('contentUrl')) if isinstance(i, dict) else i
-                                    for i in images[:5]]
-                            urls = [urljoin(link, u) for u in urls if isinstance(u, str) and u]
-                            brand = product.get('brand')
-                            result = dict(name=name, source=source, source_url=link,
-                                          name_source=source, name_source_url=link,
-                                          brand=text_value(brand.get('name') if isinstance(brand, dict) else brand))
-                            result = {key: value for key, value in result.items() if value}
-                            logging.info('EAN %s: %s verifizierter Treffer %s (%s)', ean, source, name, link)
-                            if not fallback:
-                                fallback = result
-                            if not need_image:
-                                return fallback, False
-                            image_url = self.cache_image(ean, urls, replace_image)
-                            if image_url:
-                                return {**result, **fallback,
-                                        **self.image_metadata(source, link, image_url)}, True
-                    except (requests.RequestException, ValueError, TypeError) as error:
-                        logging.info('EAN %s: %s Produktseite %s nicht verfügbar: %s',
-                                     ean, source, link, error)
-            except (requests.RequestException, ValueError, TypeError) as error:
-                logging.info('EAN %s: %s-Suche nicht verfügbar: %s', ean, source, error)
+                except (requests.RequestException, ValueError, TypeError) as error:
+                    logging.info('EAN %s: %s-Suche nicht verfügbar: %s', ean, source, error)
             logging.info('EAN %s: %s beendet (%.1fs), kein vollständiger neuer Treffer',
                          ean, source, time.monotonic() - started)
         # Use the documented, public storefront API instead of scraping more
@@ -396,12 +388,13 @@ class Images:
 
     @staticmethod
     def search_codes(ean):
-        codes = [ean]
         if len(ean) == 12:
-            codes.append('0' + ean)
-        elif len(ean) == 13 and ean.startswith('0'):
-            codes.append(ean[1:])
-        return codes
+            return ['0' + ean, ean]
+        if len(ean) == 13 and ean.startswith('0'):
+            return [ean, ean[1:]]
+        if len(ean) == 14 and ean.startswith('0'):
+            return list(dict.fromkeys([ean[1:], ean[2:] if ean.startswith('00') else ean, ean]))
+        return [ean]
 
     def shopify_products(self, host, ean):
         """Search public Shopify Ajax API and verify the actual variant barcode."""
