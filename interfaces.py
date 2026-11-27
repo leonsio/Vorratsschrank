@@ -215,6 +215,10 @@ class Interfaces:
                 version = image.stat().st_mtime_ns
             except FileNotFoundError:
                 version = None
+            if version is not None and image.name.endswith('.manual.jpg'):
+                item.update(image_source='Manuell', image_source_url='', image_url='')
+            elif version is not None and not item.get('image_source'):
+                item['image_source'] = 'Unbekannt (Altbestand)'
             item['image_path'] = f'/api/v1/images/{ean}.jpg' if version is not None else None
             item['image_version'] = str(version) if version is not None else None
         categories = self.store.categories()

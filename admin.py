@@ -559,6 +559,7 @@ Währenddessen bitte nicht scannen oder über Home Assistant buchen.</p>
                     save_jpeg(upload, self.server.image_root / (ean + '.manual.jpg'), ['JPEG', 'PNG', 'WEBP'])
                 except (OSError, Image.DecompressionBombError) as exc:
                     raise ValueError('Bitte ein gültiges JPEG-, PNG- oder WebP-Bild auswählen.') from exc
+                store.save_metadata(ean, {'image_source': 'Manuell', 'image_source_url': '', 'image_url': ''})
                 store.save_setting('web_image_revision', time.time_ns())
             elif action == 'refresh':
                 self.start_lookup(ean)
@@ -659,6 +660,7 @@ def refresh_product(db_path, image_root, config, ean):
 
 
 def main():
+    logging.basicConfig(level=logging.INFO)
     parser = argparse.ArgumentParser()
     parser.add_argument('--config', type=Path, required=True)
     parser.add_argument('--settings', type=Path, required=True)
