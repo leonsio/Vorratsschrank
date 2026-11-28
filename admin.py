@@ -89,6 +89,7 @@ button,.button{border:1px solid #1b654e;background:#1b654e;color:#fff;cursor:poi
 td,th{text-align:left;border-bottom:1px solid #e2e9e3;padding:10px 4px}
 td:first-child{font-family:monospace}p{line-height:1.5}.muted{color:#48635a}
 .photo{width:144px;height:144px;object-fit:contain;border-radius:12px;background:#f0f4ef}
+.stock-photo{display:block;width:60px;height:60px;object-fit:contain;border-radius:8px;background:#f0f4ef}
 .product-head{display:flex;gap:20px;align-items:center;flex-wrap:wrap}
 .product-head h1{overflow-wrap:anywhere}.product-head p{margin:0}
 .product-meta{display:grid;grid-template-columns:max-content 1fr;gap:8px 16px}
@@ -198,12 +199,19 @@ class Admin(BaseHTTPRequestHandler):
         items = store.inventory()
         visible = [item for item in items if any(query.casefold() in item[key].casefold()
                                                 for key in ('ean', 'name', 'category'))]
-        rows = ''.join(
-            f'<tr><td>{escape(item["ean"])}</td><td><a href="/produkt/{escape(item["ean"])}/{item["category_id"]}">'
-            f'{escape(item["name"])}</a></td>'
-            f'<td>{escape(item["category"])}</td><td>{item["quantity"]}</td></tr>'
-            for item in visible
-        )
+        rows = []
+        for item in visible:
+            ean = escape(item['ean'])
+            name = escape(item['name'])
+            url = f'/produkt/{ean}/{item["category_id"]}'
+            thumbnail = ean
+            if product_image(self.server.image_root, item['ean']).is_file():
+                thumbnail = (f'<a href="{url}" title="EAN: {ean}">'
+                             f'<img class="stock-photo" src="{url}/bild" '
+                             f'alt="{name} · EAN: {ean}" width="60" height="60" loading="lazy"></a>')
+            rows.append(f'<tr><td>{thumbnail}</td><td><a href="{url}">{name}</a></td>'
+                        f'<td>{escape(item["category"])}</td><td>{item["quantity"]}</td></tr>')
+        rows = ''.join(rows)
         rows = rows or '<tr><td colspan="4">Keine passenden Artikel.</td></tr>'
         default_category = store.default_category()
         categories = ''.join(
@@ -223,7 +231,7 @@ class Admin(BaseHTTPRequestHandler):
 <section><h2>Artikel im Vorrat</h2><form class="actions" method="get" action="/">
 <label>Barcode, Produkt oder Kategorie suchen<input name="q" value="{escape(query)}" maxlength="120"></label>
 <button>Suchen</button><a class="button" href="/bestand.csv">CSV exportieren</a></form>
-<table><thead><tr><th scope="col">Barcode</th><th scope="col">Produkt</th><th scope="col">Kategorie</th><th scope="col">Stück</th></tr></thead>
+<table><thead><tr><th scope="col">Bild / EAN</th><th scope="col">Produkt</th><th scope="col">Kategorie</th><th scope="col">Stück</th></tr></thead>
 <tbody>{rows}</tbody></table></section>""", 400 if error else 200)
 
     @property
