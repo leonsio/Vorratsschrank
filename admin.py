@@ -58,6 +58,7 @@ FIELDS = {
     'spi_speed_hz': ('SPI-Takt · Hz', 32000000, (10000, 50000000)),
     'lcd_madctl': ('Display-Ausrichtung · MADCTL', 72, (0, 255)),
     'lcd_invert': ('Display-Farben invertieren', True, None),
+    'http_debug': ('HTTP-Debug-Logs (JSON-Anfragen und Antworten)', False, None),
 }
 
 def load_config(path, settings=None):
@@ -118,6 +119,8 @@ def control(name, value):
 def read_settings(form):
     settings = {}
     for name, (_, default, limits) in FIELDS.items():
+        if name == 'http_debug' and name not in form:
+            continue
         raw = form.get(name, [''])[0]
         if isinstance(default, bool) and raw in ('true', 'false'):
             settings[name] = raw == 'true'
@@ -290,7 +293,7 @@ class Admin(BaseHTTPRequestHandler):
 <section><h2>Scanner-Dienst · {service_status()}</h2>
 <form method="post" action="/neustart">{self.csrf}<button>Dienst neu starten</button></form></section>
 {self.kwery_status(config)}
-<section><h2>Scanner, Display und Touch</h2>
+<section><h2>Scanner, Display, Touch und Diagnose</h2>
 <p class="muted">Beim Speichern startet der Scanner-Dienst neu. Der Pi bleibt eingeschaltet.</p>
 <form method="post" action="/einstellungen">{self.csrf}<div class="grid">{fields}</div>
 <p><button>Einstellungen speichern</button></p></form></section>""", 400 if error else 200)

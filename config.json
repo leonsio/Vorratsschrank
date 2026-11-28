@@ -19,6 +19,7 @@
   "uart_gap_ms": 200,
   "lookup_contact": "",
   "shop_lookup": true,
+  "http_debug": false,
   "kwery": {
     "enabled": false,
     "api_key": "",

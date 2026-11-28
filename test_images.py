@@ -351,6 +351,30 @@ class ProductLookupTests(unittest.TestCase):
             self.assertEqual(images.kwery_job('amazon', EAN)[0], 'miss')
         self.assertIn('GTIN weicht ab', images.kwery_cached('amazon', EAN)[1]['reason'])
 
+    def test_http_debug_logs_json_and_masks_credentials(self):
+        images = Images(self.images.root, kwery={'enabled': True, 'api_key': 'private-api-key'},
+                        http_debug=True)
+        response = requests.Response()
+        response.status_code = 200
+        response.url = 'https://api.kwery.co/job'
+        response.headers['Content-Type'] = 'application/json'
+        response.headers['Set-Cookie'] = 'session=secret-cookie'
+        response._content = json.dumps({'results': [{'name': 'Nori', 'gtin': EAN}],
+                                       'token': 'server-token', 'echo': 'private-api-key'}).encode()
+        with patch.object(images.session, 'post', return_value=response), \
+                self.assertLogs(level='INFO') as logs:
+            images.request('https://api.kwery.co/job', method='POST',
+                           headers={'Authorization': 'Bearer private-api-key'},
+                           json={'key': 'gtin', 'values': [EAN]})
+        output = '\n'.join(logs.output)
+        self.assertIn('HTTP-DEBUG', output)
+        self.assertIn('RESPONSE JSON', output)
+        self.assertIn('"key":"gtin"', output)
+        self.assertIn(EAN, output)
+        self.assertIn('Nori', output)
+        for secret in ('private-api-key', 'secret-cookie', 'server-token'):
+            self.assertNotIn(secret, output)
+
     def test_verified_search_card(self):
         page = html('<div data-ean="' + EAN + '"><h2>Nori</h2>'
                     '<img src="' + PHOTO + '"></div>')

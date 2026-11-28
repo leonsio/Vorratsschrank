@@ -101,6 +101,8 @@ sudo journalctl -u barcode-vorrat -f
 
 ### Produktdaten
 
+**HTTP-Debug-Modus:** Unter WebGUI → Gerät → HTTP-Debug-Logs aktivieren und speichern (Dienstneustart). Alternativ in `/etc/barcode-vorrat/config.json` `"http_debug": true` setzen, sofern keine abweichende WebGUI-Einstellung existiert. Mit `journalctl -u barcode-vorrat -f -o cat` bzw. unter WebGUI → Logs → Scanner-Dienst erscheinen `HTTP-DEBUG`-Einträge mit einer gemeinsamen Anfrage-ID, HTTP-Methode, URL, Query-Parametern, JSON-Payload, Status, Dauer, ausgewählten Headern und JSON-Antworten (auch Jobstatus und Guthaben). Sensible Felder, Cookies, bekannte Schlüssel und Tokens werden maskiert. Lange Antworten werden in nummerierte Abschnitte geteilt (maximal 256.000 Zeichen pro JSON-Ausgabe). HTML/Bilddaten werden nur mit Größe, HTTP-Daten und Fehlermeldungen protokolliert. Der Debug-Modus ist standardmäßig aus und sollte nach der Diagnose wieder deaktiviert werden, um Journal und SD-Karte zu schonen. Er löst keine zusätzliche Produktsuche aus. Lokale Cache-Treffer erzeugen keine HTTP-Anfrage.
+
 Optional kann die [Kwery API](https://docs.kwery.co/) für unvollständige Produktdaten genutzt werden. Nach erfolglosen direkten Shop-Abfragen wird zuerst Amazon per GTIN gesucht; nur bei einem definitiven fehlenden oder nicht verifizierten Treffer folgt idealo. Vorhandene vollständige Shop-Daten benötigen keinen kostenpflichtigen Abruf. Danach bleiben Brave und Open Food Facts als Rückfallquellen erhalten. In `/etc/barcode-vorrat/config.json` lokal ergänzen:
 
 ```json

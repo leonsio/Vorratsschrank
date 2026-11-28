@@ -10,7 +10,7 @@ from email.utils import parsedate_to_datetime
 import time
 from pathlib import Path
 from tempfile import NamedTemporaryFile
-from urllib.parse import urlencode, urljoin, urlsplit
+from urllib.parse import urlencode, urljoin, urlsplit, urlunsplit, parse_qsl
 
 import requests
 from bs4 import BeautifulSoup, FeatureNotFound
@@ -143,13 +143,15 @@ def read_kwery_usage(path):
 
 class Images:
     def __init__(self, directory, contact='', shops=True, *, throttle=False, stop=None,
-                 web_search=None, kwery=None):
+                 web_search=None, kwery=None, http_debug=False):
         self.root = Path(directory)
         self.root.mkdir(parents=True, exist_ok=True)
         self.shops = shops
         self.stop = stop
         self.throttle = throttle
         self.retry_at = None
+        self.http_debug = http_debug is True
+        self.http_debug_seq = 0
         kw = kwery if isinstance(kwery, dict) else {}
         self.kwery_key = str(kw.get('api_key') or '').strip() if kw.get('enabled') is True else ''
         self.kwery_limit = kw.get('credit_limit', 900)
@@ -238,6 +240,120 @@ class Images:
     def note_pause(self, until):
         self.retry_at = min(self.retry_at, until) if self.retry_at is not None else until
 
+    @staticmethod
+    def debug_sensitive_key(key):
+        key = re.sub(r'[^a-z0-9]', '', str(key).lower())
+        return (key in {'authorization', 'proxyauthorization', 'cookie', 'setcookie',
+                        'password', 'passwd', 'secret', 'token', 'jwt', 'apikey',
+                        'key', 'credential', 'credentials', 'signature', 'session',
+                        'sessionid', 'xsubscriptiontoken', 'xapikey', 'useremail',
+                        'email', 'userid', 'rapidapiuser', 'contact'}
+                or key.endswith(('token', 'password', 'secret', 'apikey', 'jwt', 'signature')))
+
+    def debug_text(self, text):
+        for secret in (self.kwery_key, self.kwery_dashboard_token, self.web_key):
+            if secret:
+                text = text.replace(secret, '[MASKIERT]')
+        text = re.sub(r'(?i)\bBearer\s+[^\s",;]+', 'Bearer [MASKIERT]', text)
+        return re.sub(r'[\x00-\x08\x0b-\x1f\x7f]', '?', text)
+
+    def debug_url(self, url):
+        try:
+            u = urlsplit(str(url))
+            host = u.netloc.rsplit('@', 1)[-1]
+            query = urlencode([(k, '[MASKIERT]' if self.debug_sensitive_key(k) else v)
+                               for k, v in parse_qsl(u.query, keep_blank_values=True)])
+            return self.debug_text(urlunsplit((u.scheme, host, u.path, query, '')))
+        except (ValueError, TypeError):
+            return '[UNGÜLTIGE URL]'
+
+    def debug_value(self, value):
+        if isinstance(value, dict):
+            return {str(k): ('[MASKIERT]' if self.debug_sensitive_key(k)
+                             and not (k == 'key' and v in ('gtin', 'asin', 'ean', 'upc'))
+                             else self.debug_value(v)) for k, v in value.items()}
+        if isinstance(value, (list, tuple)):
+            return [self.debug_value(v) for v in value]
+        if isinstance(value, str):
+            if value.startswith(('https://', 'http://')):
+                return self.debug_url(value)
+            return self.debug_text(value)
+        return value
+
+    def debug_log(self, ident, label, value, limit=256_000):
+        if not self.http_debug:
+            return
+        try:
+            data = self.debug_text(json.dumps(self.debug_value(value), ensure_ascii=False,
+                                              separators=(',', ':'), default=str))
+            original = len(data)
+            data = data[:limit]
+            chunks = [data[i:i+2000] for i in range(0, len(data), 2000)] or ['']
+            for i, part in enumerate(chunks, 1):
+                logging.info('HTTP-DEBUG #%s %s [%d/%d]%s %s', ident, label, i, len(chunks),
+                             f' (gekürzt, {original} Zeichen)' if original > limit else '', part)
+        except Exception:
+            logging.warning('HTTP-DEBUG #%s %s konnte nicht protokolliert werden', ident, label)
+
+    def debug_headers(self, headers):
+        allowed = {'accept', 'accept-language', 'content-type', 'content-length',
+                   'content-encoding', 'user-agent', 'retry-after', 'location',
+                   'date', 'server', 'x-request-id'}
+        result = {}
+        for k, v in headers.items():
+            if self.debug_sensitive_key(k):
+                result[k] = '[MASKIERT]'
+            elif k.lower() in allowed:
+                result[k] = self.debug_url(v) if k.lower() == 'location' else self.debug_text(str(v))
+        return result
+
+    def debug_response_body(self, ident, response, data):
+        if not self.http_debug:
+            return
+        content_type = response.headers.get('Content-Type', '').lower()
+        if 'json' in content_type or data.lstrip().startswith((b'{', b'[')):
+            try:
+                self.debug_log(ident, 'RESPONSE JSON', json.loads(data))
+            except (ValueError, UnicodeError):
+                logging.info('HTTP-DEBUG #%s ungültiges JSON (%d Bytes), kein Rohtext wegen möglicher Geheimnisse',
+                             ident, len(data))
+        elif 'html' in content_type or 'text/' in content_type:
+            logging.info('HTTP-DEBUG #%s HTML/Text %d Bytes (Inhalt nicht protokolliert)', ident, len(data))
+        else:
+            logging.info('HTTP-DEBUG #%s Binärdaten %d Bytes', ident, len(data))
+
+    def http_send(self, url, method='GET', **kwargs):
+        if not self.http_debug:
+            return self.session.post(url, **kwargs) if method == 'POST' else self.session.get(url, **kwargs)
+        self.http_debug_seq += 1
+        ident = self.http_debug_seq
+        started = time.monotonic()
+        try:
+            headers = dict(self.session.headers)
+            headers.update(kwargs.get('headers') or {})
+            self.debug_log(ident, 'REQUEST', dict(method=method, url=self.debug_url(url),
+                           params=kwargs.get('params'), headers=self.debug_headers(headers),
+                           json=kwargs.get('json'), timeout=kwargs.get('timeout'),
+                           stream=bool(kwargs.get('stream')), redirects=kwargs.get('allow_redirects', True)))
+        except Exception:
+            logging.warning('HTTP-DEBUG #%s Anfrage konnte nicht protokolliert werden', ident)
+        try:
+            response = self.session.post(url, **kwargs) if method == 'POST' else self.session.get(url, **kwargs)
+        except requests.RequestException as error:
+            self.debug_log(ident, 'ERROR', dict(type=type(error).__name__, message=str(error),
+                           duration=round(time.monotonic()-started, 3)))
+            raise
+        try:
+            response._barcode_debug_id = ident
+            self.debug_log(ident, 'RESPONSE', dict(status=response.status_code,
+                           url=self.debug_url(response.url), headers=self.debug_headers(response.headers),
+                           duration=round(time.monotonic()-started, 3)))
+            if not kwargs.get('stream'):
+                self.debug_response_body(ident, response, response.content)
+        except Exception:
+            logging.warning('HTTP-DEBUG #%s Antwort konnte nicht protokolliert werden', ident)
+        return response
+
     def request(self, url, *, method='GET', **kwargs):
         host = self.provider(url)
         self.before_request(host)
@@ -246,7 +362,7 @@ class Images:
                 db.execute('UPDATE kwery_monitor SET data_calls=data_calls+1 WHERE id=1')
                 count = db.execute('SELECT data_calls FROM kwery_monitor WHERE id=1').fetchone()[0]
             logging.info('Kwery: Daten-API-Aufruf Nr. %d (%s)', count, method)
-        response = (self.session.post(url, **kwargs) if method == 'POST' else self.session.get(url, **kwargs))
+        response = self.http_send(url, method, **kwargs)
         if self.throttle and response.status_code in (403, 429, 503):
             now = time.time()
             until = now + 900
@@ -297,6 +413,8 @@ class Images:
                 data.extend(chunk)
                 if len(data) > limit:
                     raise ValueError('Antwort zu groß')
+            if self.http_debug:
+                self.debug_response_body(getattr(response, '_barcode_debug_id', '?'), response, bytes(data))
             return bytes(data)
 
     def cached(self, ean):
@@ -715,7 +833,7 @@ class Images:
                        (time.time(),))
         status = 'Guthabenabfrage fehlgeschlagen'
         try:
-            with self.session.get('https://api.kwery.co/v1/account/credits',
+            with self.http_send('https://api.kwery.co/v1/account/credits',
                                   headers={'Authorization': 'Bearer ' + self.kwery_dashboard_token,
                                            'Accept': 'application/json'},
                                   timeout=(3, 5), allow_redirects=False) as response:

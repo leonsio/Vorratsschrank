@@ -546,7 +546,7 @@ def main():
     app = App(Store(root/'inventory.sqlite3'),
               Images(root/'images', config.get('lookup_contact', ''), config.get('shop_lookup', True),
                      throttle=True, stop=stop, web_search=config.get('web_search'),
-                     kwery=config.get('kwery')), events)
+                     kwery=config.get('kwery'), http_debug=config.get('http_debug', False)), events)
     if args.preview:
         app.render().save('preview.png')
         app.pool.shutdown()
