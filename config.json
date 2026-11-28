@@ -22,7 +22,9 @@
   "kwery": {
     "enabled": false,
     "api_key": "",
-    "credit_limit": 900
+    "credit_limit": 900,
+    "dashboard_session_jwt": "",
+    "balance_interval_seconds": 3600
   },
   "web_search": {
     "enabled": false,

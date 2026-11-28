@@ -177,6 +177,8 @@ class App:
         self.pool = ThreadPoolExecutor(max_workers=1)
         self.pending = {}
         self.next_queue_poll = self.since
+        self.next_balance_poll = self.since
+        self.balance_future = None
         self.index_total = None
         self.inventory_query = ''
         self.detail_lookup_message = ''
@@ -260,6 +262,21 @@ class App:
         if now < self.next_queue_poll:
             return
         self.next_queue_poll = now + .5
+        if self.balance_future is not None:
+            if not self.balance_future.done():
+                return
+            try:
+                self.balance_future.result()
+            except (CancelledError, LookupCancelled):
+                pass
+            except Exception:
+                logging.exception('Kwery-Guthabenabfrage fehlgeschlagen')
+            self.balance_future = None
+        if now >= self.next_balance_poll:
+            self.next_balance_poll = now + 30
+            if self.images.kwery_balance_due():
+                self.balance_future = self.pool.submit(self.images.kwery_balance_check)
+                return
         job = self.store.claim_lookup()
         if job:
             self.run_lookup(job)

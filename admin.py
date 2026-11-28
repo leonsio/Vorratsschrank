@@ -25,7 +25,7 @@ from urllib.parse import parse_qs, urlsplit
 
 from PIL import Image
 
-from images import product_image, save_jpeg, KWERY_LABELS, kwery_display
+from images import product_image, save_jpeg, KWERY_LABELS, kwery_display, read_kwery_usage
 from inventory_api import apply_inventory_action
 from store import Store, valid_ean
 
@@ -248,6 +248,40 @@ class Admin(BaseHTTPRequestHandler):
         css = 'notice error' if error else 'notice'
         return f'<p class="{css}" role="status">{escape(message)}</p>'
 
+    def kwery_status(self, config):
+        kw = config.get('kwery') or {}
+        if not isinstance(kw, dict):
+            kw = {}
+        usage = read_kwery_usage(self.server.image_root.parent / 'lookup-rate.sqlite3')
+        limit = kw.get('credit_limit', 900)
+        if type(limit) is not int or limit < 0:
+            limit = 900
+        def stamp(value):
+            return time.strftime('%d.%m.%Y %H:%M:%S', time.localtime(value)) if value is not None else 'Noch nicht'
+        def number(value):
+            return f'{value:.2f}'.rstrip('0').rstrip('.') if value is not None else 'Unbekannt'
+        rows = [
+            ('Status', 'Aktiviert' if kw.get('enabled') else 'Deaktiviert'),
+            ('Produktsuchaufträge (bisheriger Zähler)', str(usage['jobs'])),
+            ('Daten-API-Aufrufe inkl. Jobstatus (seit Zähler-Update)', str(usage['data_calls'])),
+            ('Lokal reservierte Credits / Limit', number(usage['reserved']) + ' / ' + str(limit)),
+            ('Verbleibendes lokales Budget', number(max(0, limit - usage['reserved']))),
+            ('Tatsächliches Kwery-Guthaben (letzter Abruf)', number(usage['balance'])),
+            ('Tatsächlich verbrauchte Credits (Kwery)', number(usage['used'])),
+            ('Guthabenabfragen (Anzahl)', str(usage['balance_calls'])),
+            ('Guthaben-Datenstand', stamp(usage['balance_at'])),
+            ('Letzter Abrufversuch', stamp(usage['last_attempt'])),
+            ('Abrufstatus', 'Zähler nicht lesbar' if usage.get('unavailable') else
+             (usage['status'] or 'Noch nicht abgefragt') if kw.get('dashboard_session_jwt') else
+             'Kein Dashboard-Token konfiguriert'),
+        ]
+        info = ''.join(f'<dt>{escape(label)}</dt><dd>{escape(value)}</dd>' for label, value in rows)
+        return ('<section><h2>Kwery API</h2><dl class="product-meta">' + info + '</dl>'
+                '<p class="muted">Lokales Budget ist eine konservative Schätzung. '
+                'Kontodaten gelten zum angezeigten Datenstand. '
+                'Guthabenabfragen lösen keine Produktsuche aus.</p>'
+                '<p><a href="/geraet">Anzeige aktualisieren</a></p></section>')
+
     def device(self, notice='', error=False):
         config = load_config(self.server.config_path, self.server.settings)
         fields = ''.join(control(name, config.get(name, default))
@@ -255,6 +289,7 @@ class Admin(BaseHTTPRequestHandler):
         self.page('Gerät', f"""{self.notice(notice, error)}
 <section><h2>Scanner-Dienst · {service_status()}</h2>
 <form method="post" action="/neustart">{self.csrf}<button>Dienst neu starten</button></form></section>
+{self.kwery_status(config)}
 <section><h2>Scanner, Display und Touch</h2>
 <p class="muted">Beim Speichern startet der Scanner-Dienst neu. Der Pi bleibt eingeschaltet.</p>
 <form method="post" action="/einstellungen">{self.csrf}<div class="grid">{fields}</div>

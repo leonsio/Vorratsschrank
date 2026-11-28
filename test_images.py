@@ -9,7 +9,7 @@ import requests
 from bs4 import BeautifulSoup
 from PIL import Image
 
-from images import Images, valid_product_name
+from images import Images, valid_product_name, read_kwery_usage
 from store import Store
 
 EAN = '8801047221432'
@@ -267,6 +267,54 @@ class ProductLookupTests(unittest.TestCase):
         second = Images(self.images.root, kwery=config)
         self.assertFalse(second.kwery_reserve())
         self.assertEqual(second.kwery_cached('amazon', EAN)[0], 'found')
+
+    def test_kwery_http_counter_separate_from_credit_reservations(self):
+        config = {'enabled': True, 'api_key': 'test'}
+        images = Images(self.images.root, kwery=config)
+        response = Mock(status_code=200)
+        with patch.object(images.session, 'post', return_value=response), \
+                patch.object(images.session, 'get', return_value=response):
+            self.assertTrue(images.kwery_reserve())
+            images.request('https://api.kwery.co/job', method='POST')
+            images.request('https://api.kwery.co/job/abc')
+            images.request('https://example.org/photo')
+        second = Images(self.images.root, kwery=config)
+        status = read_kwery_usage(second.rate_db)
+        self.assertEqual(status['data_calls'], 2)
+        self.assertEqual(status['jobs'], 1)
+        self.assertEqual(status['reserved'], 1)
+        self.assertEqual(status['balance_calls'], 0)
+
+    def test_kwery_balance_uses_separate_token_and_keeps_last_good_value(self):
+        config = {'enabled': True, 'api_key': 'data-key',
+                  'dashboard_session_jwt': 'dashboard-token', 'balance_interval_seconds': 3600}
+        images = Images(self.images.root, kwery=config)
+        response = Mock(status_code=200)
+        response.__enter__ = Mock(return_value=response)
+        response.__exit__ = Mock(return_value=False)
+        response.json.return_value = {'balance': 999.75, 'used': .25, 'included': 1000}
+        with patch('images.time.time', return_value=1000), \
+                patch.object(images.session, 'get', return_value=response) as get:
+            images.kwery_balance_check()
+            images.kwery_balance_check()
+        get.assert_called_once()
+        self.assertEqual(get.call_args.kwargs['headers']['Authorization'], 'Bearer dashboard-token')
+        self.assertEqual(get.call_args.args[0], 'https://api.kwery.co/v1/account/credits')
+        status = read_kwery_usage(images.rate_db)
+        self.assertEqual(status['balance'], 999.75)
+        self.assertEqual(status['balance_calls'], 1)
+        self.assertEqual(status['data_calls'], 0)
+        self.assertEqual(status['reserved'], 0)
+        response.status_code = 401
+        with patch('images.time.time', return_value=4600), \
+                patch.object(images.session, 'get', return_value=response):
+            images.kwery_balance_check()
+        status = read_kwery_usage(images.rate_db)
+        self.assertEqual(status['balance'], 999.75)
+        self.assertEqual(status['balance_at'], 1000)
+        self.assertEqual(status['balance_calls'], 2)
+        self.assertTrue(images.kwery_balance_disabled)
+        self.assertFalse(images.kwery_balance_due())
 
     def test_verified_search_card(self):
         page = html('<div data-ean="' + EAN + '"><h2>Nori</h2>'

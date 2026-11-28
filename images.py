@@ -2,6 +2,7 @@
 import io
 import json
 import logging
+import math
 import re
 import sqlite3
 from contextlib import closing
@@ -115,6 +116,31 @@ def bounded_field(value, depth=0):
     return None
 
 
+def read_kwery_usage(path):
+    """Read shared counters without creating a database from the WebGUI."""
+    result = dict(jobs=0, reserved=0, data_calls=0, balance_calls=0,
+                  last_attempt=None, balance_at=None, balance=None,
+                  used=None, included=None, status='')
+    path = Path(path)
+    if not path.is_file():
+        return result
+    try:
+        with closing(sqlite3.connect(path.resolve().as_uri() + '?mode=ro', uri=True)) as db:
+            db.row_factory = sqlite3.Row
+            tables = {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+            if 'kwery_usage' in tables:
+                row = db.execute('SELECT calls,reserved FROM kwery_usage WHERE id=1').fetchone()
+                if row:
+                    result.update(jobs=row['calls'], reserved=row['reserved'])
+            if 'kwery_monitor' in tables:
+                row = db.execute('SELECT * FROM kwery_monitor WHERE id=1').fetchone()
+                if row:
+                    result.update({k: row[k] for k in row.keys() if k != 'id'})
+    except sqlite3.Error:
+        result['unavailable'] = True
+    return result
+
+
 class Images:
     def __init__(self, directory, contact='', shops=True, *, throttle=False, stop=None,
                  web_search=None, kwery=None):
@@ -130,6 +156,13 @@ class Images:
         if type(self.kwery_limit) is not int or self.kwery_limit < 0:
             self.kwery_limit = 900
         self.kwery_disabled = False
+        self.kwery_dashboard_token = (str(kw.get('dashboard_session_jwt') or '').strip()
+                                      if self.kwery_key else '')
+        self.kwery_balance_interval = kw.get('balance_interval_seconds', 3600)
+        if type(self.kwery_balance_interval) is not int:
+            self.kwery_balance_interval = 3600
+        self.kwery_balance_interval = max(300, self.kwery_balance_interval)
+        self.kwery_balance_disabled = False
         search = web_search if isinstance(web_search, dict) else {}
         self.web_key = str(search.get('api_key') or '').strip() if search.get('enabled') is True else ''
         self.web_enabled = search.get('enabled') is True
@@ -149,6 +182,14 @@ class Images:
                 db.execute('CREATE TABLE IF NOT EXISTS web_usage (month TEXT PRIMARY KEY, calls INTEGER NOT NULL)')
                 db.execute('CREATE TABLE IF NOT EXISTS kwery_usage (id INTEGER PRIMARY KEY CHECK(id=1), calls INTEGER NOT NULL, reserved REAL NOT NULL)')
                 db.execute('CREATE TABLE IF NOT EXISTS kwery_cache (source TEXT NOT NULL, gtin TEXT NOT NULL, state TEXT NOT NULL, payload TEXT NOT NULL, updated REAL NOT NULL, PRIMARY KEY(source,gtin))')
+                db.execute("""CREATE TABLE IF NOT EXISTS kwery_monitor (
+                    id INTEGER PRIMARY KEY CHECK(id=1),
+                    data_calls INTEGER NOT NULL DEFAULT 0,
+                    balance_calls INTEGER NOT NULL DEFAULT 0,
+                    last_attempt REAL, balance_at REAL, balance REAL,
+                    used REAL, included REAL, status TEXT NOT NULL DEFAULT ''
+                )""")
+                db.execute('INSERT OR IGNORE INTO kwery_monitor(id) VALUES (1)')
         if self.web_enabled and not self.web_key:
             logging.warning('Brave-Websuche aktiviert, aber API-Schlüssel fehlt')
         self.session = requests.Session()
@@ -200,6 +241,11 @@ class Images:
     def request(self, url, *, method='GET', **kwargs):
         host = self.provider(url)
         self.before_request(host)
+        if self.kwery_key and host == 'api.kwery.co' and urlsplit(url).path.startswith('/job'):
+            with closing(sqlite3.connect(self.rate_db)) as db, db:
+                db.execute('UPDATE kwery_monitor SET data_calls=data_calls+1 WHERE id=1')
+                count = db.execute('SELECT data_calls FROM kwery_monitor WHERE id=1').fetchone()[0]
+            logging.info('Kwery: Daten-API-Aufruf Nr. %d (%s)', count, method)
         response = (self.session.post(url, **kwargs) if method == 'POST' else self.session.get(url, **kwargs))
         if self.throttle and response.status_code in (403, 429, 503):
             now = time.time()
@@ -650,6 +696,49 @@ class Images:
             except (requests.RequestException, ValueError, TypeError, AttributeError) as error:
                 logging.info('EAN %s: %s API nicht verfügbar: %s', ean, source, error)
         return fallback, False
+
+    def kwery_balance_due(self):
+        if not self.kwery_dashboard_token or self.kwery_balance_disabled:
+            return False
+        status = read_kwery_usage(self.rate_db)
+        if status.get('unavailable'):
+            return False
+        return status['last_attempt'] is None or time.time() - status['last_attempt'] >= self.kwery_balance_interval
+
+    def kwery_balance_check(self):
+        if not self.kwery_balance_due():
+            return
+        self.check_stop()
+        # Separate account plane: no product request, no paid job, no shop cooldown.
+        with closing(sqlite3.connect(self.rate_db)) as db, db:
+            db.execute("UPDATE kwery_monitor SET balance_calls=balance_calls+1,last_attempt=?,status='Abfrage läuft' WHERE id=1",
+                       (time.time(),))
+        status = 'Guthabenabfrage fehlgeschlagen'
+        try:
+            with self.session.get('https://api.kwery.co/v1/account/credits',
+                                  headers={'Authorization': 'Bearer ' + self.kwery_dashboard_token,
+                                           'Accept': 'application/json'},
+                                  timeout=(3, 5), allow_redirects=False) as response:
+                if response.status_code in (401, 403):
+                    self.kwery_balance_disabled = True
+                    status = 'Dashboard-Token ungültig oder abgelaufen'
+                elif response.status_code != 200:
+                    status = 'Guthabenabfrage: HTTP ' + str(response.status_code)
+                else:
+                    data = response.json()
+                    values = [data.get(k) for k in ('balance', 'used', 'included')]
+                    if all(type(v) in (float, int) and math.isfinite(v) for v in values):
+                        with closing(sqlite3.connect(self.rate_db)) as db, db:
+                            db.execute("UPDATE kwery_monitor SET balance_at=?,balance=?,used=?,included=?,status='OK' WHERE id=1",
+                                       (time.time(), *values))
+                        logging.info('Kwery: Kontostand %.2f Credits, verbraucht %.2f', values[0], values[1])
+                        return
+                    status = 'Ungültige Guthabenantwort'
+        except (requests.RequestException, ValueError, TypeError, AttributeError, OverflowError) as error:
+            status = 'Guthabenabfrage fehlgeschlagen (' + type(error).__name__ + ')'
+        with closing(sqlite3.connect(self.rate_db)) as db, db:
+            db.execute('UPDATE kwery_monitor SET status=? WHERE id=1', (status,))
+        logging.warning('Kwery: %s', status)
 
     def kwery_cached(self, source, code):
         with closing(sqlite3.connect(self.rate_db)) as db:
