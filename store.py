@@ -69,9 +69,29 @@ class Store:
             """, (ean, priority, time.time_ns()))
         return True
 
+    def request_all_lookups(self):
+        with self.db:
+            self.db.execute('BEGIN IMMEDIATE')
+            codes = [row[0] for row in self.db.execute('SELECT DISTINCT ean FROM stock ORDER BY ean')
+                     if valid_ean(row[0])]
+            now = time.time_ns()
+            self.db.executemany("""
+                INSERT INTO lookup_queue(ean, priority, requested) VALUES (?, 2, ?)
+                ON CONFLICT(ean) DO UPDATE SET priority=excluded.priority, requested=excluded.requested,
+                    not_before=0, retry_count=0
+                WHERE lookup_queue.priority < 2
+            """, [(ean, now + i) for i, ean in enumerate(codes)])
+        return len(codes)
+
+    def lookup_queue_count(self, bulk=False):
+        return self.db.execute('SELECT COUNT(*) FROM lookup_queue' +
+                               (' WHERE priority>=2' if bulk else '')).fetchone()[0]
+
     def reset_lookup_queue(self):
         with self.db:
-            self.db.execute('UPDATE lookup_queue SET running=0 WHERE running=1')
+            # Drop legacy periodic jobs and scheduled retries, retain initial/manual jobs.
+            self.db.execute('DELETE FROM lookup_queue WHERE priority=0 OR retry_count>0')
+            self.db.execute('UPDATE lookup_queue SET running=0, not_before=0 WHERE running=1')
 
     def claim_lookup(self):
         # Only the scanner service consumes the queue.
@@ -86,19 +106,13 @@ class Store:
                 self.db.execute('UPDATE lookup_queue SET running=1 WHERE ean=?', (row['ean'],))
         return dict(row) if row else None
 
-    def finish_lookup(self, ean, requested, status, retry_at=None):
+    def finish_lookup(self, ean, requested, status):
         with self.db:
             self.db.execute('BEGIN IMMEDIATE')
             self.db.execute('INSERT OR REPLACE INTO lookup_history VALUES (?, ?, ?)',
                             (ean, time.time(), status))
-            row = self.db.execute('SELECT retry_count FROM lookup_queue WHERE ean=? AND requested=?',
-                                  (ean, requested)).fetchone()
-            if row and row[0] == 0 and retry_at is not None:
-                self.db.execute('UPDATE lookup_queue SET running=0, priority=0, not_before=?, retry_count=1 '
-                                'WHERE ean=? AND requested=?', (retry_at, ean, requested))
-            else:
-                self.db.execute('DELETE FROM lookup_queue WHERE ean=? AND requested=?', (ean, requested))
-            # A higher-priority request arrived while an earlier job was running.
+            self.db.execute('DELETE FROM lookup_queue WHERE ean=? AND requested=?', (ean, requested))
+            # Preserve a separately requested higher-priority manual job.
             self.db.execute('UPDATE lookup_queue SET running=0 WHERE ean=?', (ean,))
 
     def lookup_state(self, ean):
@@ -190,7 +204,7 @@ class Store:
                 return variant
         return variants[0] if len(code) == 14 and variants else code
 
-    def change(self, ean, mode, category_id=1, best_before=None):
+    def change(self, ean, mode, category_id=1, best_before=None, *, index_new=False):
         if not valid_ean(ean) or mode not in ('in', 'out'):
             raise ValueError('Ungültige EAN oder Aktion')
         if best_before:
@@ -198,8 +212,11 @@ class Store:
         with self.db:
             self.db.execute("BEGIN IMMEDIATE")
             if mode == 'in':
-                self.db.execute('INSERT OR IGNORE INTO products(ean) VALUES (?)', (ean,))
+                inserted = self.db.execute('INSERT OR IGNORE INTO products(ean) VALUES (?)', (ean,)).rowcount
                 self.add_lot(ean, category_id, best_before or '')
+                if inserted and index_new:
+                    self.db.execute('INSERT OR IGNORE INTO lookup_queue(ean,priority,requested) VALUES (?,1,?)',
+                                    (ean, time.time_ns()))
             else:
                 lots = self.lots(ean, category_id)
                 if best_before:

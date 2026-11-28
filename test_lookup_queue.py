@@ -8,7 +8,7 @@ from unittest.mock import Mock, patch
 
 import requests
 
-from app import App, LOOKUP_REFRESH
+from app import App
 from images import Images, LookupCancelled, ProviderPaused
 from store import Store
 
@@ -49,23 +49,38 @@ class SharedQueueTests(unittest.TestCase):
         self.assertEqual((second['ean'], second['priority']), (EAN, 3))
         self.assertNotEqual(first['requested'], second['requested'])
 
-    def test_delayed_retry_does_not_block_other_jobs_and_runs_once(self):
-        with patch('store.time.time', return_value=1000):
-            self.web.request_lookup(EAN, 3)
-            job = self.scanner.claim_lookup()
-            self.scanner.finish_lookup(EAN, job['requested'], 'Teilweise', retry_at=1100)
-            self.web.request_lookup(OTHER, 1)
-            other = self.scanner.claim_lookup()
-            self.assertEqual(other['ean'], OTHER)
-            self.scanner.finish_lookup(OTHER, other['requested'], 'Fertig')
-            self.assertIsNone(self.scanner.claim_lookup())
-            self.assertIn('Weitere Suche ab', self.web.lookup_state(EAN))
-        with patch('store.time.time', return_value=1100):
-            retry = self.scanner.claim_lookup()
-            self.assertEqual(retry['ean'], EAN)
-            self.assertEqual(retry['retry_count'], 1)
-            self.scanner.finish_lookup(EAN, retry['requested'], 'Teilweise', retry_at=1200)
-            self.assertFalse(self.web.lookup_queued(EAN))
+    def test_restart_discards_old_automatic_jobs(self):
+        self.web.request_lookup(EAN, 0)
+        self.web.request_lookup(OTHER, 3)
+        self.scanner.reset_lookup_queue()
+        self.assertFalse(self.web.lookup_queued(EAN))
+        self.assertEqual(self.scanner.claim_lookup()['ean'], OTHER)
+
+    def test_first_checkin_only_and_manual_bulk(self):
+        self.scanner.change(EAN, 'in', index_new=True)
+        first = self.scanner.claim_lookup()
+        self.assertEqual(first['priority'], 1)
+        self.scanner.finish_lookup(EAN, first['requested'], 'Teilweise')
+        self.web.change(EAN, 'in', index_new=True)
+        self.web.change(EAN, 'out', index_new=True)
+        self.assertIsNone(self.scanner.claim_lookup())
+        self.web.change(OTHER, 'in', index_new=True)
+        second = self.scanner.claim_lookup()
+        self.scanner.finish_lookup(OTHER, second['requested'], 'Fertig')
+        self.assertEqual(self.web.request_all_lookups(), 2)
+        self.assertEqual(self.scanner.lookup_queue_count(bulk=True), 2)
+        self.assertEqual(self.scanner.claim_lookup()['priority'], 2)
+
+    def test_no_periodic_lookup_for_incomplete_product(self):
+        self.scanner.change(EAN, 'in')
+        images = Images(self.root / 'images', shops=False)
+        images.lookup = Mock(return_value={})
+        app = App(self.scanner, images, queue.Queue())
+        self.addCleanup(app.pool.shutdown)
+        app.refresh_stock()
+        images.lookup.assert_not_called()
+        self.assertFalse(app.queue_lookup(EAN))
+        self.assertIsNone(self.scanner.claim_lookup())
 
     def test_restart_recovers_running_job_and_history(self):
         self.scanner.request_lookup(EAN, 3)

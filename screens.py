@@ -251,9 +251,9 @@ class Screen:
         self.button((12, 229, 308, 277), f'Display-Timeout · {app.display_timeout} s',
                     lambda: app.edit_timeout('display_timeout', 'Display-Timeout'), size=17)
         self.button((12, 294, 308, 346), 'Indizierung starten', app.start_indexing, BLUE, 19)
-        remaining = len(app.index_queue) + (app.indexing_product is not None)
+        remaining = app.store.lookup_queue_count(bulk=True)
         if remaining:
-            self.center(363, f'Indizierung: {app.index_total - remaining} / {app.index_total}', size=16, color=MUTED)
+            self.center(363, f'{remaining} manuelle Suchaufträge offen', size=16, color=MUTED)
         elif app.index_total:
             self.center(363, f'{app.index_total} Produkte geprüft', size=16, color=MUTED)
         elif app.index_total == 0:

@@ -6,7 +6,6 @@ import queue
 import signal
 import threading
 import time
-from collections import deque
 from concurrent.futures import CancelledError, ThreadPoolExecutor
 from pathlib import Path
 from datetime import date
@@ -21,10 +20,6 @@ from uart import decode_scan, uart_scanner
 
 IDLE_TIMEOUT = 60
 RETRIGGER_DELAY = 0.75
-LOOKUP_TICK = 30
-LOOKUP_RETRY = 3600
-LOOKUP_REFRESH = 30 * 86400
-LOOKUP_FALLBACK_REFRESH = 86400
 
 
 def usb_scanner(path, events, stop):
@@ -181,10 +176,7 @@ class App:
         self.status = 'Scanner verbinden …'
         self.pool = ThreadPoolExecutor(max_workers=1)
         self.pending = {}
-        self.next_lookup = self.since
         self.next_queue_poll = self.since
-        self.index_queue = deque()
-        self.indexing_product = None
         self.index_total = None
         self.inventory_query = ''
         self.detail_lookup_message = ''
@@ -257,57 +249,25 @@ class App:
         return self.store.product(ean)['name'] != ean and self.images.cached(ean)
 
     def start_indexing(self):
-        if self.indexing_product is not None or self.index_queue:
-            return
-        self.index_queue.extend(ean for ean, _ in self.store.items() if valid_ean(ean))
-        self.index_total = len(self.index_queue)
+        if not self.store.lookup_queue_count(bulk=True):
+            self.index_total = self.store.request_all_lookups()
 
     def refresh_stock(self):
+        # Consume explicit requests and first-time check-in jobs only.
         if self.pending:
             return
         now = time.monotonic()
         if now < self.next_queue_poll:
             return
         self.next_queue_poll = now + .5
-        # Always claim existing requests before producing automatic work.
         job = self.store.claim_lookup()
-        if job is None and self.index_queue:
-            ean = self.index_queue.popleft()
-            if self.queue_lookup(ean, manual=True, bulk=True):
-                self.indexing_product = ean
-            job = self.store.claim_lookup()
-        if job is None and now >= self.next_lookup:
-            self.next_lookup = now + LOOKUP_TICK
-            history = self.store.lookup_history()
-            wall_now = time.time()
-            products = sorted(self.store.items(), key=lambda item: history.get(item[0], -1))
-            for ean, _ in products:
-                if not valid_ean(ean):
-                    continue
-                last = history.get(ean)
-                item = self.store.product(ean)
-                interval = LOOKUP_RETRY
-                if self.lookup_complete(ean):
-                    interval = (LOOKUP_REFRESH if item.get('name_source') not in (None, 'Open Food Facts')
-                                and item.get('image_source') not in (None, 'Open Food Facts')
-                                else LOOKUP_FALLBACK_REFRESH)
-                if last is not None and wall_now - last < interval:
-                    continue
-                if self.queue_lookup(ean, periodic=True):
-                    break
-            job = self.store.claim_lookup()
         if job:
             self.run_lookup(job)
 
-    def queue_lookup(self, ean, scanned=False, manual=False, periodic=False, bulk=False):
-        if not valid_ean(ean):
+    def queue_lookup(self, ean, *, manual=False):
+        if not manual or not valid_ean(ean):
             return False
-        if not (manual or periodic):
-            last = self.store.lookup_history().get(ean)
-            if self.lookup_complete(ean) or (last is not None and time.time() - last < 300):
-                return False
-        priority = 2 if bulk else 3 if manual else 1 if scanned else 0
-        return self.store.request_lookup(ean, priority)
+        return self.store.request_lookup(ean, 3)
 
     def run_lookup(self, job):
         ean = job['ean']
@@ -341,18 +301,15 @@ class App:
         elif kind == 'product':
             ean, metadata, status = data
             job = self.pending.pop(ean, None)
-            if ean == self.indexing_product:
-                self.indexing_product = None
-            retry_at = metadata.pop('_lookup_retry_at', None)
+            paused = metadata.pop('_lookup_retry_at', None) is not None
+            if paused:
+                status = 'Anbieter pausiert. Bei Bedarf manuell erneut suchen.'
             if metadata:
                 self.store.save_metadata(ean, metadata)
             else:
                 self.store.revision += 1
             if job:
-                self.store.finish_lookup(ean, job['requested'], status, retry_at=retry_at)
-                if retry_at is not None and job.get('retry_count', 0) == 0:
-                    logging.info('EAN %s: erneute Suche frühestens %s', ean,
-                                 time.strftime('%d.%m. %H:%M:%S', time.localtime(retry_at)))
+                self.store.finish_lookup(ean, job['requested'], status)
             if self.screen == 'detail' and ean == self.selected[0]:
                 self.detail_lookup_message = self.store.lookup_state(ean)
         elif kind == 'scan':
@@ -371,13 +328,12 @@ class App:
                 return
             self.ean = code = self.store.barcode_key(code)
             self.scanned_date = best_before
-            qty, changed = self.store.change(code, self.mode, self.scan_category, best_before)
+            qty, changed = self.store.change(code, self.mode, self.scan_category, best_before, index_new=True)
             self.scan_completed = changed
             if changed:
                 self.message = f'Bestand hier: {qty}'
             else:
                 self.message = 'Kein passendes MHD' if best_before else 'Hier nicht im Bestand'
-            self.queue_lookup(code, scanned=True)
 
     def paginate(self, values, size):
         count = max(1, (len(values) + size - 1) // size)
@@ -429,7 +385,6 @@ class App:
         self.inventory_page = self.page
         self.selected = ean, category
         self.detail_lookup_message = ''
-        self.queue_lookup(ean)
         self.go('detail')
 
     def return_inventory(self):

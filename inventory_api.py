@@ -28,11 +28,9 @@ def apply_inventory_action(store, lookup, data):
         return {'product': store.product(ean), 'best_before': scanned_date}
     if action in ('in', 'out'):
         best_before = parse_date('best_before', scanned_date)
-        quantity, changed = store.change(ean, action, category, best_before)
+        quantity, changed = store.change(ean, action, category, best_before, index_new=True)
         if not changed:
             raise ValueError('Kein passender Bestand in dieser Kategorie')
-        if action == 'in':
-            lookup(ean, scanned=True)
         return {'ean': ean, 'quantity': quantity}
     if not store.lots(ean, category):
         raise ValueError('Produkt ist hier nicht im Bestand')

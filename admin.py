@@ -231,6 +231,9 @@ class Admin(BaseHTTPRequestHandler):
 <section><h2>Artikel im Vorrat</h2><form class="actions" method="get" action="/">
 <label>Barcode, Produkt oder Kategorie suchen<input name="q" value="{escape(query)}" maxlength="120"></label>
 <button>Suchen</button><a class="button" href="/bestand.csv">CSV exportieren</a></form>
+<form class="actions" method="post" action="/indizierung">{self.csrf}
+<button>Alle Produkte neu indizieren</button>
+<span class="muted">{store.lookup_queue_count()} Suchaufträge offen</span></form>
 <table><thead><tr><th scope="col">Bild / EAN</th><th scope="col">Produkt</th><th scope="col">Kategorie</th><th scope="col">Stück</th></tr></thead>
 <tbody>{rows}</tbody></table></section>""", 400 if error else 200)
 
@@ -563,6 +566,9 @@ Währenddessen bitte nicht scannen oder über Home Assistant buchen.</p>
             self.restore_backup(form, upload)
         elif self.path == '/buchen':
             self.book(form)
+        elif self.path == '/indizierung':
+            count = self.server.store.request_all_lookups()
+            self.stock('', f'{count} Produkte zur Indizierung vorgemerkt.')
         elif match := PRODUCT.fullmatch(self.path):
             ean, category, extra = match.groups()
             if extra or not valid_ean(ean) or int(category) > 2**63 - 1:
@@ -643,14 +649,8 @@ Währenddessen bitte nicht scannen oder über Home Assistant buchen.</p>
     def start_lookup(self, ean):
         self.server.store.request_lookup(ean, 3)
 
-    def defer_lookup(self, ean, *, scanned=False):
-        store = self.server.store
-        last = store.lookup_history().get(ean)
-        if store.product(ean)['name'] != ean and product_image(self.server.image_root, ean).is_file():
-            return False
-        if last is not None and time.time() - last < 300:
-            return False
-        return store.request_lookup(ean, 1)
+    def defer_lookup(self, ean, *, manual=False):
+        return self.server.store.request_lookup(ean, 3) if manual else False
 
     def book(self, form):
         try:
