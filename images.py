@@ -445,14 +445,25 @@ class Images:
     def lookup(self, ean, replace_image=False, preserve_shop_image=False, allow_kwery=True):
         self.retry_at = None
         logging.info('EAN %s: Produktsuche (Bild erneuern: %s)', ean, replace_image)
-        shop, saved = self.shop_lookup(ean, replace_image) if self.shops else ({}, False)
-        self.check_stop()
         need_image = not self.cached(ean) or (replace_image and not
                      (self.root / (ean + '.manual.jpg')).is_file())
-        if self.shops and self.kwery_key and allow_kwery and not (shop.get('name') and (saved or not need_image)):
-            found, kwery_saved = self.kwery_lookup(ean, replace_image, download_image=not saved)
-            shop = {**shop, **found}
+        use_kwery = self.shops and bool(self.kwery_key) and allow_kwery
+        if use_kwery:
+            shop, saved = self.shop_lookup(ean, replace_image, stage='primary')
+        else:
+            shop, saved = self.shop_lookup(ean, replace_image) if self.shops else ({}, False)
+        self.check_stop()
+        if use_kwery and not (shop.get('name') and (saved or not need_image)):
+            found, kwery_saved = self.kwery_lookup(ean, replace_image,
+                                                  download_image=need_image and not saved)
+            shop = {**found, **shop}
             saved = saved or kwery_saved
+        self.check_stop()
+        if use_kwery and not (shop.get('name') and (saved or not need_image)):
+            found, other_saved = self.shop_lookup(ean, replace_image, stage='other')
+            shop = {**found, **shop}
+            saved = saved or other_saved
+        self.check_stop()
         if self.shops and self.web_key and not (shop.get('name') and (saved or not need_image)):
             found, web_saved = self.web_lookup(ean, replace_image)
             shop = {**found, **shop}
@@ -744,13 +755,19 @@ class Images:
                         product['_link'] = next(iter(links))
                     yield product
 
-    def shop_lookup(self, ean, replace_image=False):
+    def shop_lookup(self, ean, replace_image=False, *, stage='all'):
         shops = (
-            ('idealo', 'https://www.idealo.de', '/preisvergleich/MainSearchProductCategory.html?q='),
             ('Amazon', 'https://www.amazon.de', '/s?k='),
+            ('idealo', 'https://www.idealo.de', '/preisvergleich/MainSearchProductCategory.html?q='),
             ('Kaufland', 'https://www.kaufland.de', '/s/?search_value='),
             ('Tavato', 'https://www.tavato.de', '/p/'),
         )
+        if stage == 'primary':
+            shops = shops[:2]
+        elif stage == 'other':
+            shops = shops[2:]
+        elif stage != 'all':
+            raise ValueError('Unbekannte Suchstufe')
         fallback = {}
         need_image = not self.cached(ean) or (
             replace_image and not (self.root / (ean + '.manual.jpg')).is_file())
@@ -835,6 +852,8 @@ class Images:
                     logging.info('EAN %s: %s-Suche nicht verfügbar: %s', ean, source, error)
             logging.info('EAN %s: %s beendet (%.1fs), kein vollständiger neuer Treffer',
                          ean, source, time.monotonic() - started)
+        if stage == 'primary':
+            return fallback, False
         # Use the documented, public storefront API instead of scraping more
         # search-result pages when the big marketplaces cannot supply a photo.
         for source, host in (
@@ -1112,14 +1131,16 @@ class Images:
         if len(code) != 13:
             logging.info('EAN %s: Kwery übersprungen (GTIN-13 erforderlich)', ean)
             return {}, False
+        fallback = {}
         for source in ('amazon', 'idealo'):
+            self.check_stop()
             state, payload = self.kwery_job(source, code)
             if state == 'miss':
                 continue
             if state != 'found':
                 # Don't spend a second credit while Amazon has an unfinished job,
                 # or while authentication, budget or API availability is unclear.
-                return {}, False
+                return fallback, False
             content = payload['content']
             name = self.name_value(content.get('name'))
             hosts = {'amazon.de'} if source == 'amazon' else {'idealo.de'}
@@ -1166,9 +1187,12 @@ class Images:
                                      approved_hosts=KWERY_IMAGE_HOSTS) if download_image else ''
             if image:
                 result.update(self.image_metadata(label, link, image))
-            # A verified Amazon product is a hit even if its image download fails.
-            return result, bool(image)
-        return {}, False
+            if image or not download_image:
+                return result, bool(image)
+            if not fallback:
+                fallback = result
+            logging.info('EAN %s: %s ohne nutzbares Bild, nächste Quelle', ean, label)
+        return fallback, False
 
     @staticmethod
     def approved_url(url, hosts):

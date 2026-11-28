@@ -80,8 +80,11 @@ class ProductLookupTests(unittest.TestCase):
             data, saved = self.images.shop_lookup(upc)
         self.assertTrue(saved)
         self.assertEqual(data['name'], 'Sesam')
+        self.assertIn('amazon.de', calls[0])
         self.assertTrue(calls[0].endswith('0' + upc))
-        self.assertTrue(calls[2].endswith('=' + upc))
+        idealo_calls = [url for url in calls if 'idealo.de' in url]
+        self.assertTrue(idealo_calls[0].endswith('0' + upc))
+        self.assertTrue(idealo_calls[2].endswith('=' + upc))
         self.assertTrue((self.images.root / (upc + '.jpg')).is_file())
 
     def test_shop_search_stops_on_forbidden(self):
@@ -293,6 +296,44 @@ class ProductLookupTests(unittest.TestCase):
         with patch.object(images, 'kwery_job', return_value=('found', {'content': content})) as job:
             images.kwery_lookup(EAN, download_image=False)
         job.assert_called_once_with('amazon', EAN)
+
+    def test_lookup_order_kwery_between_primary_and_other_shops(self):
+        images = Images(self.images.root, kwery={'enabled': True, 'api_key': 'test'},
+                        web_search={'enabled': True, 'api_key': 'test'})
+        calls = []
+
+        def shop(ean, replace_image=False, *, stage='all'):
+            calls.append(stage)
+            if stage == 'primary':
+                return {}, False
+            return {'name': 'Nori', 'image_source': 'Kaufland', 'image_url': PHOTO}, True
+
+        def kwery(ean, replace_image=False, download_image=True):
+            calls.append('kwery')
+            return {'name': 'Nori (Kwery)', 'kwery_manufacturer': 'Hersteller'}, False
+
+        with patch.object(images, 'shop_lookup', side_effect=shop), \
+                patch.object(images, 'kwery_lookup', side_effect=kwery), \
+                patch.object(images, 'web_lookup') as web, \
+                patch.object(images, 'food_lookup', return_value={}):
+            result = images.lookup(EAN)
+        self.assertEqual(calls, ['primary', 'kwery', 'other'])
+        self.assertEqual(result['name'], 'Nori (Kwery)')
+        self.assertEqual(result['image_source'], 'Kaufland')
+        self.assertEqual(result['kwery_manufacturer'], 'Hersteller')
+        web.assert_not_called()
+
+    def test_kwery_idealo_after_amazon_name_without_image(self):
+        images = Images(self.images.root, kwery={'enabled': True, 'api_key': 'test'})
+        amazon = {'content': {'gtin': EAN, 'name': 'Nori Amazon'}}
+        idealo = {'content': {'gtin': EAN, 'name': 'Nori Idealo',
+                              'image_url': 'https://cdn.idealo.com/nori.jpg'}}
+        with patch.object(images, 'kwery_job', side_effect=[('found', amazon), ('found', idealo)]) as job, \
+                patch.object(images, 'download', return_value=jpeg()):
+            result, saved = images.kwery_lookup(EAN)
+        self.assertTrue(saved)
+        self.assertEqual(result['image_source'], 'Kwery/idealo')
+        self.assertEqual([c.args[0] for c in job.call_args_list], ['amazon', 'idealo'])
 
     def test_kwery_credit_limit_and_positive_cache_survive_restart(self):
         config = {'enabled': True, 'api_key': 'test', 'credit_limit': 1}
