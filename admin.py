@@ -501,7 +501,10 @@ Währenddessen bitte nicht scannen oder über Home Assistant buchen.</p>
         url = urlsplit(self.path)
         if url.path == '/':
             query = parse_qs(url.query)
-            self.stock(query.get('q', [''])[0][:120], 'Buchung gespeichert.' if 'gebucht' in query else '')
+            notice = 'Buchung gespeichert.' if 'gebucht' in query else ''
+            if re.fullmatch(r'[0-9]{1,9}', query.get('indiziert', [''])[0]):
+                notice = query['indiziert'][0] + ' Produkte zur Indizierung vorgemerkt.'
+            self.stock(query.get('q', [''])[0][:120], notice)
         elif match := PRODUCT.fullmatch(url.path):
             ean, category, view = match.groups()
             if not valid_ean(ean) or int(category) > 2**63 - 1:
@@ -568,7 +571,7 @@ Währenddessen bitte nicht scannen oder über Home Assistant buchen.</p>
             self.book(form)
         elif self.path == '/indizierung':
             count = self.server.store.request_all_lookups()
-            self.stock('', f'{count} Produkte zur Indizierung vorgemerkt.')
+            self.reply(303, headers=[('Location', f'/?indiziert={count}')])
         elif match := PRODUCT.fullmatch(self.path):
             ean, category, extra = match.groups()
             if extra or not valid_ean(ean) or int(category) > 2**63 - 1:

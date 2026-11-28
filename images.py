@@ -82,7 +82,9 @@ KWERY_LABELS = (
     ('kwery_dimensions', 'Abmessungen'), ('kwery_variant', 'Variante'),
     ('kwery_model_number', 'Modellnummer'), ('kwery_important_information', 'Wichtige Hinweise'),
     ('kwery_features', 'Merkmale'), ('kwery_specs', 'Produkteigenschaften'),
-    ('kwery_product_details', 'Produktdetails'), ('kwery_rating', 'Bewertung (Rohwert)'),
+    ('kwery_product_details', 'Produktdetails'), ('kwery_product_overview', 'Produktübersicht'),
+    ('kwery_bullet_text', 'Produktmerkmale'), ('kwery_color', 'Farbe'), ('kwery_material', 'Material'),
+    ('kwery_rating', 'Bewertung (Rohwert)'),
     ('kwery_rating_count', 'Anzahl Bewertungen'), ('kwery_price', 'Preis bei Abruf'),
     ('kwery_currency', 'Währung'), ('kwery_trust_score', 'Kwery-Vertrauenswert'),
     ('kwery_identity', 'Kwery-Identität'), ('kwery_observed_at', 'Datenstand'),
@@ -719,7 +721,7 @@ class Images:
                 logging.info('EAN %s: Kwery/%s GTIN-Suche', code, source)
                 response = self.request(base, method='POST', headers=headers,
                                         json={'source': source, 'country': 'de', 'key': 'gtin',
-                                              'values': [code], 'wait': 10, 'max_pages': 1,
+                                              'values': [code], 'max_pages': 1,
                                               'max_age': 86400, 'not_found_max_age': 30},
                                         timeout=(3, 18), allow_redirects=False)
             with response:
@@ -744,8 +746,11 @@ class Images:
                 if isinstance(job_id, str) and re.fullmatch(r'[A-Za-z0-9_-]{1,128}', job_id):
                     self.kwery_save(source, code, 'pending', {
                         'job_id': job_id, 'created': cached.get('created', time.time())})
-                    self.note_pause(time.time() + 30)
                     logging.info('EAN %s: Kwery/%s Job wartet auf Ergebnis', code, source)
+                    # Poll the same job once during the current explicit lookup.
+                    if not pending:
+                        return self.kwery_job(source, code)
+                    self.note_pause(time.time() + 30)
                     return 'pending', {}
                 return 'error', {}
             # Only one returned entry may match the submitted source and GTIN.
@@ -777,8 +782,8 @@ class Images:
             # Store only relevant product fields, not thousands of seller offers.
             keys = ('gtin', 'name', 'url', 'product_id', 'brand_name', 'manufacturer',
                     'description', 'ingredients', 'categories', 'category', 'product_type',
-                    'weight', 'dimensions', 'variant', 'model_number', 'important_information',
-                    'features', 'specs', 'product_details', 'product_overview', 'rating',
+                    'weight', 'dimensions', 'variant', 'model_number', 'color', 'material', 'important_information',
+                    'features', 'specs', 'product_details', 'product_overview', 'bullet_text', 'description_text', 'rating',
                     'rating_count', 'currency', 'price_min', 'buybox', 'image_url', 'image_urls')
             clean = {k: v for k in keys if (v := bounded_field(content.get(k))) is not None}
             # Price snapshot only; never use other sellers' titles or logos.
@@ -789,6 +794,12 @@ class Images:
                        'observed_at': bounded_field(row.get('observed_at') or row.get('updated_at'))}
             self.kwery_save(source, code, 'found', payload)
             return 'found', payload
+        except ProviderPaused:
+            if not pending:
+                with closing(sqlite3.connect(self.rate_db)) as db, db:
+                    db.execute('UPDATE kwery_usage SET calls=MAX(0,calls-1),reserved=MAX(0,reserved-1) WHERE id=1')
+                    db.execute('DELETE FROM kwery_cache WHERE source=? AND gtin=?', (source, code))
+            return 'pending', {}
         except (requests.RequestException, ValueError, TypeError, AttributeError) as error:
             # Do not log request headers or server bodies containing credentials.
             logging.info('EAN %s: Kwery/%s nicht verfügbar (%s)', code, source, type(error).__name__)
@@ -823,10 +834,15 @@ class Images:
                 'product_type': 'product_type', 'weight': 'weight', 'dimensions': 'dimensions',
                 'variant': 'variant', 'model_number': 'model_number',
                 'important_information': 'important_information', 'features': 'features',
-                'specs': 'specs', 'product_details': 'product_details', 'rating': 'rating',
+                'specs': 'specs', 'product_details': 'product_details', 'product_overview': 'product_overview',
+                'bullet_text': 'bullet_text', 'color': 'color', 'material': 'material', 'rating': 'rating',
                 'rating_count': 'rating_count', 'currency': 'currency',
             }
             result.update({'kwery_' + k: content[v] for k, v in fields.items() if v in content})
+            if not result.get('kwery_description') and content.get('description_text'):
+                result['kwery_description'] = content['description_text']
+            if not result.get('kwery_categories') and content.get('category'):
+                result['kwery_categories'] = content['category']
             result['kwery_price'] = ((content.get('buybox') or {}).get('price')
                                      if source == 'amazon' else content.get('price_min'))
             result.update(kwery_trust_score=payload.get('trust_score'), kwery_identity=payload.get('identity'),

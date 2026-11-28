@@ -243,6 +243,31 @@ class ProductLookupTests(unittest.TestCase):
         second = Images(self.images.root, web_search=config)
         self.assertFalse(second.reserve_web_query())
 
+    def test_kwery_amazon_first_and_idealo_only_after_miss(self):
+        images = Images(self.images.root, kwery={'enabled': True, 'api_key': 'test'})
+        content = {'gtin': EAN, 'name': 'Nori', 'url': 'https://www.idealo.de/preisvergleich/OffersOfProduct/123',
+                   'manufacturer': 'Beispiel', 'specs': [{'name': 'Gewicht', 'value': '20 g'}],
+                   'image_url': 'https://cdn.idealo.com/nori.jpg'}
+        with patch.object(images, 'kwery_job', side_effect=[('miss', {}), ('found', {'content': content})]) as job, \
+                patch.object(images, 'download', return_value=jpeg()):
+            result, saved = images.kwery_lookup(EAN)
+        self.assertTrue(saved)
+        self.assertEqual([c.args[0] for c in job.call_args_list], ['amazon', 'idealo'])
+        self.assertEqual(result['kwery_manufacturer'], 'Beispiel')
+        self.assertEqual(result['kwery_specs'][0]['value'], '20 g')
+        with patch.object(images, 'kwery_job', return_value=('found', {'content': content})) as job:
+            images.kwery_lookup(EAN, download_image=False)
+        job.assert_called_once_with('amazon', EAN)
+
+    def test_kwery_credit_limit_and_positive_cache_survive_restart(self):
+        config = {'enabled': True, 'api_key': 'test', 'credit_limit': 1}
+        first = Images(self.images.root, kwery=config)
+        self.assertTrue(first.kwery_reserve())
+        first.kwery_save('amazon', EAN, 'found', {'content': {'name': 'Nori'}})
+        second = Images(self.images.root, kwery=config)
+        self.assertFalse(second.kwery_reserve())
+        self.assertEqual(second.kwery_cached('amazon', EAN)[0], 'found')
+
     def test_verified_search_card(self):
         page = html('<div data-ean="' + EAN + '"><h2>Nori</h2>'
                     '<img src="' + PHOTO + '"></div>')
