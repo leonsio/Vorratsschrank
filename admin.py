@@ -9,12 +9,14 @@ from email.parser import BytesParser
 from html import escape
 from http.server import BaseHTTPRequestHandler, HTTPServer
 import io
+import ipaddress
 import json
 import logging
 from pathlib import Path
 import re
 import secrets
 import sqlite3
+import socket
 import subprocess
 import time
 import zipfile
@@ -35,6 +37,7 @@ IMAGE_LIMIT = 4_000_000
 BACKUP_LIMIT = 32_000_000
 BACKUP_IMAGE = re.compile(r'[0-9]{8,14}(?:\.manual)?\.jpg')
 BACKUP_TABLES = ('categories', 'products', 'stock', 'settings')
+DEFAULT_TRUSTED_NETWORKS = ('192.168.0.0/16',)
 LOG_DEFAULT = 100
 LOG_MAX = 500
 LOG_UNITS = {
@@ -67,6 +70,46 @@ def load_config(path, settings=None):
         overrides = json.loads(settings.read_text())
         config.update({name: overrides[name] for name in FIELDS if name in overrides})
     return config
+
+
+def trusted_networks(config):
+    """Missing config uses the LAN default; invalid config disables bypass."""
+    values = config.get('web_trusted_networks', list(DEFAULT_TRUSTED_NETWORKS))
+    try:
+        if not isinstance(values, list) or not all(isinstance(value, str) for value in values):
+            raise ValueError('expected a list of CIDR strings')
+        return tuple(ipaddress.ip_network(value, strict=True) for value in values)
+    except ValueError:
+        logging.warning('Ungültige web_trusted_networks: Anmeldung für alle Clients erforderlich.')
+        return ()
+
+
+def trusted_client(address, networks):
+    try:
+        ip = ipaddress.ip_address(address)
+    except ValueError:
+        return False
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+        ip = ip.ipv4_mapped
+    return any(ip.version == network.version and ip in network for network in networks)
+
+
+def trusted_host(header, local_address, aliases=()):
+    """Do not bypass authentication for arbitrary DNS names (DNS rebinding)."""
+    try:
+        parsed = urlsplit('//' + header)
+        if parsed.username is not None or parsed.password is not None or parsed.path or parsed.query or parsed.fragment:
+            return False
+        host = (parsed.hostname or '').rstrip('.').lower()
+        if not host:
+            return False
+        try:
+            return ipaddress.ip_address(host) == ipaddress.ip_address(local_address)
+        except ValueError:
+            hostname = socket.gethostname().rstrip('.').lower()
+            return host in (hostname, hostname.split('.')[0] + '.local', *aliases)
+    except ValueError:
+        return False
 
 
 STYLE = """
@@ -182,6 +225,14 @@ class Admin(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def authorized(self):
+        # Trust the socket peer only, never proxy-supplied addresses.
+        forwarded = any(name in self.headers for name in
+                        ('Forwarded', 'X-Forwarded-For', 'X-Real-IP', 'X-Forwarded-Host'))
+        if (not forwarded
+                and trusted_client(self.client_address[0], self.server.trusted_networks)
+                and trusted_host(self.headers.get('Host', ''), self.connection.getsockname()[0],
+                                 self.server.trusted_hosts)):
+            return True
         supplied = self.headers.get('Authorization', '').encode()
         if secrets.compare_digest(supplied, self.server.authorization):
             return True
@@ -746,6 +797,12 @@ def main():
     parser.add_argument('--port', type=int, default=8080)
     args = parser.parse_args()
     config = json.loads(args.config.read_text())
+    networks = trusted_networks(config)
+    aliases = config.get('web_trusted_hosts', [])
+    if not isinstance(aliases, list) or not all(isinstance(value, str) for value in aliases):
+        logging.warning('Ungültige web_trusted_hosts: keine zusätzlichen Hostnamen erlaubt.')
+        aliases = []
+    aliases = tuple(value.rstrip('.').lower() for value in aliases if value)
     password = args.password_file.read_text().strip()
     if len(password) < 16:
         parser.error('Das Admin-Passwort muss mindestens 16 Zeichen haben.')
@@ -758,6 +815,8 @@ def main():
         server.config_path = args.config
         server.settings = args.settings
         server.csrf = secrets.token_urlsafe()
+        server.trusted_networks = networks
+        server.trusted_hosts = aliases
         server.authorization = b'Basic ' + base64.b64encode(f'admin:{password}'.encode())
         server.store = Store(server.db_path)
         try:
