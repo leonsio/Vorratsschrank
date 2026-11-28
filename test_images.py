@@ -158,6 +158,21 @@ class ProductLookupTests(unittest.TestCase):
         page = html('<h1>Falsches Produkt</h1><input value="' + EAN + '">')
         self.assertEqual(list(self.images.verified_products(page, EAN, detail=True)), [])
 
+    def test_amazon_full_gtin_label_and_leading_zero(self):
+        ean = '4316734073996'
+        page = html('<h1 id="productTitle">Ricefield Reisbandnudeln</h1>'
+                    '<img id="landingImage" src="' + PHOTO + '">'
+                    '<table><tr><th>Hersteller</th><td>RICEFIELD</td></tr>'
+                    '<tr><th class="a-color-secondary a-size-base voyager-ns-desktop-table-label">'
+                    ' Global Trade Identification Number </th>'
+                    '<td class="a-size-base voyager-ns-desktop-table-value"> 04316734073996 </td></tr>'
+                    '<tr><th>Ursprungsland</th><td>Vietnam</td></tr></table>')
+        self.assertIn('04316734073996', self.images.labelled_codes(page))
+        result = self.images.html_product(page, ean, detail=True)
+        self.assertEqual(result['name'], 'Ricefield Reisbandnudeln')
+        self.assertEqual(result['image'], [PHOTO])
+        self.assertIsNone(self.images.html_product(page, EAN, detail=True))
+
     def test_amazon_card_with_labelled_upc_is_used_directly(self):
         page = html('<div data-component-type="s-search-result">'
                     '<a href="/dp/B123456789"><h2>Reisbandnudeln</h2></a>'

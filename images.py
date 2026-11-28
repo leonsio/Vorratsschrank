@@ -561,7 +561,11 @@ class Images:
         for attr in ('data-gtin', 'data-ean', 'data-upc'):
             if root.has_attr(attr):
                 codes.append(str(root[attr]))
-        label = r'(?:ean(?:[- ]?(?:8|13|nummer|code))?|gtin(?:[- ]?(?:8|12|13|14))?|upc(?:[- ]?(?:a|code))?|barcode)'
+        label = (r'(?:ean(?:[- ]?(?:8|13|nummer|code))?|gtin(?:[- ]?(?:8|12|13|14))?'
+                 r'|upc(?:[- ]?(?:a|code))?|barcode'
+                 r'|global\s+trade\s+identification\s+number(?:\s*\(gtin\))?'
+                 r'|globale\s+artikelnummer(?:\s*\(gtin\))?'
+                 r'|global\s+trade\s+item\s+number(?:\s*\(gtin\))?)')
         # Only visit text containing a code label, not every nested container.
         for value in root.find_all(string=re.compile(r'\b' + label + r'\b', re.I)):
             node = value.parent
@@ -592,6 +596,8 @@ class Images:
                              'abweichende/mehrdeutige Codes ' + ', '.join(dict.fromkeys(codes))
                              if codes else 'kein expliziter GTIN/EAN/UPC-Wert')
             return None
+        if detail:
+            logging.info('EAN %s: HTML verifiziert: %s', ean, ', '.join(dict.fromkeys(codes)))
         # CSS selector lists return document order, not preference order.
         # Amazon often places shopping controls before the actual product title.
         selectors = ('#productTitle', 'h1#title', 'h1', 'meta[property="og:title"]') if detail else (
