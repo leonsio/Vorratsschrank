@@ -158,6 +158,26 @@ class ProductLookupTests(unittest.TestCase):
         page = html('<h1>Falsches Produkt</h1><input value="' + EAN + '">')
         self.assertEqual(list(self.images.verified_products(page, EAN, detail=True)), [])
 
+    def test_detail_substring_is_indirect_and_search_echo_is_rejected(self):
+        ean = '4316734073996'
+        head = '<h1 id="productTitle">Ricefield Reisbandnudeln</h1><img id="landingImage" src="' + PHOTO + '">'
+        page = html(head + '<p>Artikelnummer: 04316734073996</p>')
+        result = list(self.images.verified_products(page, ean, detail=True, source='Amazon'))
+        self.assertTrue(result[0]['_substring_match'])
+        self.assertEqual(result[0]['image'], [PHOTO])
+        self.assertEqual(list(self.images.verified_products(page, ean, source='Amazon')), [])
+        for extra in ('<input value="' + ean + '">',
+                      '<form><span>' + ean + '</span></form>',
+                      '<a href="/s?k=' + ean + '">Suche</a>',
+                      '<p>' + ean + '</p><p>EAN: ' + WRONG + '</p>',
+                      '<p>' + ean + '</p><script type="application/ld+json">'
+                      '{"@type":"Product","gtin13":"' + WRONG + '"}</script>'):
+            self.assertEqual(list(self.images.verified_products(html(head + extra), ean,
+                                                                 detail=True, source='Amazon')), [])
+        data_page = html(head + '<div data-product-code="prefix-' + ean + '-suffix"></div>')
+        self.assertTrue(list(self.images.verified_products(data_page, ean, detail=True,
+                                                           source='Amazon'))[0]['_substring_match'])
+
     def test_amazon_full_gtin_label_and_leading_zero(self):
         ean = '4316734073996'
         page = html('<h1 id="productTitle">Ricefield Reisbandnudeln</h1>'

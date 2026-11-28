@@ -588,15 +588,42 @@ class Images:
         return [code.strip() for code in codes
                 if isinstance(code, str) and re.fullmatch(r'[0-9]{8}|[0-9]{12,14}', code.strip())]
 
-    def html_product(self, root, ean, detail=False):
+    def html_substring_match(self, root, ean):
+        # A substring is weaker than a labelled barcode. Ignore navigation,
+        # search fields, links and scripts that may merely repeat the query.
+        if not re.fullmatch(r'[0-9]{12,14}', ean):
+            return False
+        pattern = re.compile(re.escape(ean))
+        ignored = ('form', 'nav', 'header', 'footer', 'script', 'style',
+                   'input', 'textarea', 'select', 'noscript', 'a', 'template')
+        for node in root.find_all(string=pattern):
+            if node.parent and node.parent.name not in ignored and not node.find_parent(ignored):
+                return True
+        # Some product data is only exposed through HTML data attributes.
+        for node in root.find_all(True):
+            if node.name in ignored or node.find_parent(ignored):
+                continue
+            for key, value in node.attrs.items():
+                if key.startswith('data-') or key == 'content':
+                    if isinstance(value, str) and pattern.search(value) and '://' not in value:
+                        return True
+        return False
+
+    def html_product(self, root, ean, detail=False, allow_substring=False):
         codes = self.labelled_codes(root)
-        if not codes or not all(self.code_matches(code, ean) for code in codes):
+        partial = False
+        if codes and not all(self.code_matches(code, ean) for code in codes):
             if detail:
-                logging.info('EAN %s: HTML abgelehnt: %s', ean,
-                             'abweichende/mehrdeutige Codes ' + ', '.join(dict.fromkeys(codes))
-                             if codes else 'kein expliziter GTIN/EAN/UPC-Wert')
+                logging.info('EAN %s: HTML abgelehnt: abweichende/mehrdeutige Codes %s',
+                             ean, ', '.join(dict.fromkeys(codes)))
             return None
-        if detail:
+        if not codes:
+            partial = detail and allow_substring and self.html_substring_match(root, ean)
+            if not partial:
+                if detail:
+                    logging.info('EAN %s: HTML abgelehnt: kein expliziter GTIN/EAN/UPC-Wert', ean)
+                return None
+        if detail and not partial:
             logging.info('EAN %s: HTML verifiziert: %s', ean, ', '.join(dict.fromkeys(codes)))
         # CSS selector lists return document order, not preference order.
         # Amazon often places shopping controls before the actual product title.
@@ -633,9 +660,16 @@ class Images:
                     url = node.get('data-src') or node.get('src')
                     if url:
                         images.append(url)
+        if partial and not images:
+            logging.info('EAN %s: HTML-Teilstring abgelehnt: kein Produktbild', ean)
+            return None
         brand = root.select_one('[itemprop="brand"]')
-        return dict(name=name, image=images,
-                    brand=text_value(self.node_value(brand)) if brand else '')
+        result = dict(name=name, image=images,
+                      brand=text_value(self.node_value(brand)) if brand else '')
+        if partial:
+            result['_substring_match'] = True
+            logging.info('EAN %s: HTML-Teilstring gefunden (indirekt verifiziert): %s', ean, name)
+        return result
 
     def search_cards(self, root):
         # Scope evidence to one product card; never read GTIN from the whole result page.
@@ -672,6 +706,8 @@ class Images:
         return sorted(ranks, key=ranks.get, reverse=True)
 
     def verified_products(self, root, ean, detail=False, host='', source=''):
+        conflicting_json = False
+        exact_json = False
         for script in root.select('script[type="application/ld+json"]'):
             try:
                 objects = json.loads(script.string or script.get_text())
@@ -682,13 +718,18 @@ class Images:
                          ('gtin', 'gtin8', 'gtin12', 'gtin13', 'gtin14', 'ean', 'upc')]
                 codes = [c for c in codes if c]
                 if codes and all(self.code_matches(code, ean) for code in codes):
+                    exact_json = True
                     yield product
                 elif detail:
+                    if codes:
+                        conflicting_json = True
                     logging.info('EAN %s: JSON-LD abgelehnt (%s): %s', ean,
                                  self.name_value(product.get('name')) or 'ohne Titel',
                                  'abweichender Code' if codes else 'kein GTIN/EAN/UPC-Wert')
         if detail:
-            product = self.html_product(root, ean, detail=True)
+            product = self.html_product(root, ean, detail=True,
+                                        allow_substring=source in ('Amazon', 'idealo', 'Kaufland')
+                                        and not conflicting_json and not exact_json)
             if product:
                 yield product
         else:
@@ -757,12 +798,13 @@ class Images:
                                         for i in images[:5]]
                                 urls = [urljoin(product_link, u) for u in urls if isinstance(u, str) and u]
                                 brand = product.get('brand')
-                                result = dict(name=name, source=source, source_url=product_link,
-                                              name_source=source, name_source_url=product_link,
+                                evidence_source = source + ' (EAN-Teilstring)' if product.get('_substring_match') else source
+                                result = dict(name=name, source=evidence_source, source_url=product_link,
+                                              name_source=evidence_source, name_source_url=product_link,
                                               brand=text_value(brand.get('name') if isinstance(brand, dict) else brand))
                                 result = {key: value for key, value in result.items() if value}
-                                logging.info('EAN %s: %s verifizierter Treffer %s (%s), %d Bild-URLs',
-                                             ean, source, name, product_link, len(urls))
+                                logging.info('EAN %s: %s Treffer %s (%s), %d Bild-URLs',
+                                             ean, evidence_source, name, product_link, len(urls))
                                 if not fallback:
                                     fallback = result
                                 if not need_image:
@@ -770,7 +812,7 @@ class Images:
                                 image_url = self.cache_image(ean, urls, replace_image)
                                 if image_url:
                                     return {**result, **fallback,
-                                            **self.image_metadata(source, product_link, image_url)}, True
+                                            **self.image_metadata(evidence_source, product_link, image_url)}, True
                                 logging.info('EAN %s: %s kein neues Bild gespeichert: %s', ean, source, product_link)
                         except ProviderPaused:
                             raise
