@@ -48,6 +48,27 @@ Updates gültig. Die Verbindung nutzt HTTP. Den Port ausschließlich in einem
 vertrauenswürdigen lokalen Netz verwenden und im Router keine Portfreigabe
 einrichten.
 
+Direkte Verbindungen aus `192.168.0.0/16` benötigen standardmäßig keine
+Anmeldung und haben vollen Zugriff (auch auf Einstellungen, Logs und Backups).
+Andere Clients verwenden weiterhin Benutzername und Passwort.
+In `/etc/barcode-vorrat/config.json` lassen sich die Netze ändern:
+
+```json
+"web_trusted_networks": ["192.168.0.0/16", "10.0.0.0/24"],
+"web_trusted_hosts": []
+```
+
+Eine leere Liste `"web_trusted_networks": []` erzwingt die Anmeldung für alle.
+Fehlt der Schlüssel bei einer bestehenden Installation, gilt der Standard.
+Ungültige Netzangaben deaktivieren die Ausnahme. Für die passwortlose Nutzung
+die IP des Pi, seinen Hostnamen oder dessen .local-Namen verwenden.
+Weitere eigene Hostnamen können explizit in `web_trusted_hosts` eingetragen
+werden. Nur vertrauenswürdige Namen eintragen (Schutz vor DNS-Rebinding).
+Weitergeleitete Adress-Header werden nicht zur Freigabe genutzt.
+Hinter einem Reverse-Proxy die Ausnahme deaktivieren, da dessen IP sonst als
+Client-IP erscheinen kann. Nach Konfigurationsänderungen
+`sudo systemctl restart barcode-admin` ausführen.
+
 - **Bestand** zeigt Produkte, Kategorien und Stückzahlen, bietet eine Suche,
   manuelle Ein- und Ausbuchungen mit Kategorie und optionalem MHD und
   exportiert den gesamten Bestand als CSV.
@@ -65,7 +86,7 @@ einrichten.
   Scanner-Dienstes. Der separate Webdienst bleibt erreichbar.
 - **Logs** zeigt die letzten 100 Journal-Einträge des Scanner- und Webdienstes.
   Dienst und Anzahl (1–500) sind wählbar; **Aktualisieren** lädt die neuesten
-  Einträge. Nur angemeldete Benutzer können die Ansicht öffnen. Der Webdienst
+  Einträge. Die normalen Zugriffsregeln der Webverwaltung gelten auch hier. Der Webdienst
   erhält hierfür über systemd die zusätzliche Gruppe `systemd-journal`.
 - Der Browser speichert Gerätewerte in `/var/lib/barcode-admin/settings.json`.
   Diese Werte haben Vorrang vor den gleichnamigen Feldern in
