@@ -181,6 +181,30 @@ class ProductLookupTests(unittest.TestCase):
         self.assertTrue(list(self.images.verified_products(data_page, ean, detail=True,
                                                            source='Amazon'))[0]['_substring_match'])
 
+    def test_common_structured_gtin_validation(self):
+        ean = '4316734073996'
+        for product in ({'gtin14': '04316734073996'},
+                        {'EAN': ean},
+                        {'global_trade_identification_number': '04316734073996'},
+                        {'specs': [{'name': 'Global Trade Identification Number', 'value': '04316734073996'}]},
+                        {'barcode': '0' + ean}):
+            self.assertTrue(self.images.structured_matches(product, ean))
+        self.assertFalse(self.images.structured_matches({'gtin': ean, 'ean': WRONG}, ean))
+        self.assertFalse(self.images.structured_matches({'query': {'gtin': ean}}, ean))
+        self.assertFalse(self.images.structured_matches({'gtin14': '14316734073996'}, ean))
+        self.assertFalse(self.images.structured_matches({'description': ean}, ean))
+
+    def test_substring_fallback_tavato_and_web_product_only(self):
+        ean = '4316734073996'
+        page = html('<h1>Reisbandnudeln</h1><p>Artikelnummer: 04316734073996</p>'
+                    '<meta property="og:image" content="' + PHOTO + '">')
+        self.assertTrue(list(self.images.verified_products(page, ean, detail=True,
+                                                           source='Tavato'))[0]['_substring_match'])
+        self.assertTrue(list(self.images.verified_products(page, ean, detail=True,
+                                                           source='Websuche', allow_substring=True))[0]['_substring_match'])
+        self.assertEqual(list(self.images.verified_products(page, ean, detail=True,
+                                                            source='Websuche', allow_substring=False)), [])
+
     def test_amazon_full_gtin_label_and_leading_zero(self):
         ean = '4316734073996'
         page = html('<h1 id="productTitle">Ricefield Reisbandnudeln</h1>'

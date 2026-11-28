@@ -124,7 +124,7 @@ class InventoryUpgradeTests(unittest.TestCase):
     def test_product_source_order_and_verified_fallback(self):
         images = Images(self.path / 'images')
         response = Mock(status_code=200)
-        response.json.return_value = {'product': {'product_name_de': 'Penne', 'shelf_life_days': 365}}
+        response.json.return_value = {'product': {'code': EAN, 'product_name_de': 'Penne', 'shelf_life_days': 365}}
         with patch.object(images.session, 'get', return_value=response), patch.object(images, 'shop_lookup', return_value=({}, False)) as shop:
             data = images.lookup(EAN)
             self.assertEqual((data['name'], data['source'], data['shelf_life_days']),
@@ -138,7 +138,7 @@ class InventoryUpgradeTests(unittest.TestCase):
         with patch.object(images.session, 'get', return_value=response), patch.object(
                 images, 'download', return_value=page.encode()):
             data = images.lookup(EAN)
-            self.assertEqual((data['name'], data['source']), ('Passender Treffer', 'idealo'))
+            self.assertEqual((data['name'], data['source']), ('Passender Treffer', 'Amazon'))
 
     def test_cached_shop_image_is_not_replaced_by_food_facts(self):
         images = Images(self.path / 'images')

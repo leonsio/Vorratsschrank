@@ -483,10 +483,60 @@ class Images:
         return result
 
     @staticmethod
-    def code_matches(code, ean):
-        code = str(code).strip()
-        return (len(code) in (8, 12, 13, 14) and code.isascii() and code.isdigit()
-                and code.lstrip('0') == ean.lstrip('0'))
+    def normalize_gtin(code):
+        # Preserve packaging-level indicators: only leading zero padding is equivalent.
+        if isinstance(code, bool) or not isinstance(code, (str, int)):
+            return ''
+        code = re.sub(r'[\s\u200e\u200f\u202a-\u202e\u2066-\u2069]', '', str(code))
+        return code.zfill(14) if re.fullmatch(r'[0-9]{8}|[0-9]{12,14}', code) else ''
+
+    @classmethod
+    def code_matches(cls, code, ean):
+        actual = cls.normalize_gtin(code)
+        return bool(actual) and actual == cls.normalize_gtin(ean)
+
+    @staticmethod
+    def barcode_field(key):
+        key = re.sub(r'[^a-z0-9]', '', str(key).lower())
+        return key in ('gtin', 'gtin8', 'gtin12', 'gtin13', 'gtin14',
+                       'ean', 'ean8', 'ean13', 'eancode', 'eannummer',
+                       'upc', 'upca', 'upccode', 'barcode', 'barcodes',
+                       'globaltradeidentificationnumber', 'globaltradeitemnumber',
+                       'globaltradeitemnumbergtin', 'globaltradeidentificationnumbergtin')
+
+    @classmethod
+    def structured_codes(cls, product, *, include_code=False):
+        # Only product-level barcode fields, never a request, seller offer,
+        # related product, description or arbitrary identifier.
+        if not isinstance(product, dict):
+            return []
+        codes = []
+        def add(value):
+            if isinstance(value, (list, tuple)):
+                for item in value:
+                    add(item)
+            elif value is not None and value != '':
+                codes.append(value)
+        for key, value in product.items():
+            if cls.barcode_field(key) or (include_code and key == 'code'):
+                add(value)
+        # Some providers expose product specifications as named properties.
+        for key in ('specs', 'product_details', 'product_overview', 'additionalProperty'):
+            block = product.get(key)
+            if isinstance(block, dict):
+                for name, value in block.items():
+                    if cls.barcode_field(name):
+                        add(value)
+            elif isinstance(block, list):
+                for item in block:
+                    if isinstance(item, dict) and cls.barcode_field(item.get('name') or item.get('label')):
+                        add(item.get('value'))
+        return codes
+
+    @classmethod
+    def structured_matches(cls, product, ean, *, include_code=False):
+        codes = cls.structured_codes(product, include_code=include_code)
+        return bool(codes) and all(cls.code_matches(code, ean) for code in codes)
 
     @staticmethod
     def name_value(value):
@@ -503,11 +553,15 @@ class Images:
             if response.status_code == 404:
                 return {}
             response.raise_for_status()
-            product = response.json().get('product') or {}
+            envelope = response.json()
+            product = envelope.get('product') or {}
             if not isinstance(product, dict) or not product:
                 return {}
-            if product.get('code') and not self.code_matches(product['code'], ean):
-                logging.warning('EAN %s: abweichender Open-Food-Facts-Code', ean)
+            codes = self.structured_codes(product, include_code=True)
+            if envelope.get('code'):
+                codes.append(envelope['code'])
+            if not codes or not all(self.code_matches(code, ean) for code in codes):
+                logging.warning('EAN %s: Open Food Facts abgelehnt: fehlender oder abweichender Barcode', ean)
                 return {}
             name = next((name for key in ('product_name_de', 'generic_name_de', 'product_name_en',
                                           'generic_name_en', 'product_name', 'generic_name', 'product_name_ko')
@@ -604,7 +658,8 @@ class Images:
         # search fields, links and scripts that may merely repeat the query.
         if not re.fullmatch(r'[0-9]{12,14}', ean):
             return False
-        pattern = re.compile(re.escape(ean))
+        pattern = re.compile('|'.join(re.escape(code) for code in self.search_codes(ean)
+                                      if len(code) >= 12))
         ignored = ('form', 'nav', 'header', 'footer', 'script', 'style',
                    'input', 'textarea', 'select', 'noscript', 'a', 'template')
         for node in root.find_all(string=pattern):
@@ -716,7 +771,7 @@ class Images:
             ranks[link] = max(ranks.get(link, -1), score) if score >= 0 else score
         return sorted(ranks, key=ranks.get, reverse=True)
 
-    def verified_products(self, root, ean, detail=False, host='', source=''):
+    def verified_products(self, root, ean, detail=False, host='', source='', allow_substring=None):
         conflicting_json = False
         exact_json = False
         for script in root.select('script[type="application/ld+json"]'):
@@ -725,9 +780,7 @@ class Images:
             except ValueError:
                 continue
             for product in self.products(objects):
-                codes = [product.get(key) for key in
-                         ('gtin', 'gtin8', 'gtin12', 'gtin13', 'gtin14', 'ean', 'upc')]
-                codes = [c for c in codes if c]
+                codes = self.structured_codes(product)
                 if codes and all(self.code_matches(code, ean) for code in codes):
                     exact_json = True
                     yield product
@@ -738,8 +791,10 @@ class Images:
                                  self.name_value(product.get('name')) or 'ohne Titel',
                                  'abweichender Code' if codes else 'kein GTIN/EAN/UPC-Wert')
         if detail:
+            if allow_substring is None:
+                allow_substring = source in ('Amazon', 'idealo', 'Kaufland', 'Tavato')
             product = self.html_product(root, ean, detail=True,
-                                        allow_substring=source in ('Amazon', 'idealo', 'Kaufland')
+                                        allow_substring=allow_substring
                                         and not conflicting_json and not exact_json)
             if product:
                 yield product
@@ -1084,11 +1139,12 @@ class Images:
             identity = (trust.get('components') or {}).get('identity')
             # Kwery documents 0.7 as the neutral first-observation identity score.
             # An echoed query is not independent proof; keep the exact GTIN gate.
-            gtin = content.get('gtin')
+            codes = self.structured_codes(content)
+            gtin = codes[0] if codes else None
             name = self.name_value(content.get('name'))
             reasons = []
-            if not self.code_matches(gtin, code):
-                reasons.append('GTIN fehlt' if not gtin else 'GTIN weicht ab')
+            if not self.structured_matches(content, code):
+                reasons.append('GTIN fehlt' if not codes else 'GTIN weicht ab')
             if not name:
                 reasons.append('Titel fehlt')
             if type(identity) in (int, float) and identity < .7:
@@ -1107,6 +1163,8 @@ class Images:
                     'features', 'specs', 'product_details', 'product_overview', 'bullet_text', 'description_text', 'rating',
                     'rating_count', 'currency', 'price_min', 'buybox', 'image_url', 'image_urls')
             clean = {k: v for k in keys if (v := bounded_field(content.get(k))) is not None}
+            # Store a normalized verified code regardless of the original field name.
+            clean['gtin'] = code
             # Price snapshot only; never use other sellers' titles or logos.
             if isinstance(clean.get('buybox'), dict):
                 clean['buybox'] = {'price': clean['buybox'].get('price')}
@@ -1265,7 +1323,7 @@ class Images:
                         data = json.loads(self.download(api_url, 1_500_000, approved_hosts=self.web_hosts))
                         variants = data.get('variants') or []
                         for variant in variants:
-                            if not self.code_matches(variant.get('barcode'), ean):
+                            if not self.structured_matches(variant, ean):
                                 continue
                             image = variant.get('featured_image') or ''
                             if isinstance(image, dict):
@@ -1279,15 +1337,30 @@ class Images:
                         pass
                 if not products:
                     raw = self.download(link, 3_000_000, approved_hosts=self.web_hosts)
-                    document = BeautifulSoup(raw, 'html.parser')
-                    products = list(self.verified_products(document, ean, detail=True))
+                    try:
+                        document = BeautifulSoup(raw, 'lxml')
+                    except FeatureNotFound:
+                        document = BeautifulSoup(raw, 'html.parser')
+                    # The relaxed check is permitted only on identifiable product
+                    # pages, not search/category/home pages returned by Brave.
+                    path = product_link.path.lower()
+                    product_marker = document.select_one(
+                        'meta[property="og:type"][content="product"], [itemtype$="/Product"], '
+                        '#productTitle, #landingImage, form[action*="/cart/add"]')
+                    known_path = bool(re.search(r'/(?:products?|p|dp|offersofproduct)/[^/]+', path))
+                    listing = (not path.strip('/') or bool(re.search(
+                        r'/(?:search|collections|categories|category|s)(?:/|$)|mainsearch', path)))
+                    is_detail = not listing and (known_path or product_marker is not None)
+                    products = list(self.verified_products(document, ean, detail=True,
+                                                          source='Websuche', allow_substring=is_detail))
                 for product in products:
                     name = self.name_value(product.get('name'))
                     if not name:
                         continue
                     brand = product.get('brand')
-                    data = dict(name=name, name_source='Websuche', name_source_url=link,
-                                source='Websuche', source_url=link,
+                    evidence_source = 'Websuche (EAN-Teilstring)' if product.get('_substring_match') else 'Websuche'
+                    data = dict(name=name, name_source=evidence_source, name_source_url=link,
+                                source=evidence_source, source_url=link,
                                 brand=text_value(brand.get('name') if isinstance(brand, dict) else brand))
                     data = {k: v for k, v in data.items() if v}
                     if not fallback:
@@ -1306,7 +1379,7 @@ class Images:
                     saved = self.cache_image(ean, urls, replace_image,
                                              approved_hosts=self.web_hosts | set(WEB_IMAGE_HOSTS))
                     if saved:
-                        return {**data, **fallback, **self.image_metadata('Websuche', link, saved)}, True
+                        return {**data, **fallback, **self.image_metadata(evidence_source, link, saved)}, True
                 if not products:
                     logging.info('EAN %s: Websuch-Treffer ohne bestätigten Barcode: %s', ean, link)
             except (requests.RequestException, ValueError, TypeError, AttributeError) as error:
@@ -1350,7 +1423,7 @@ class Images:
                     continue
                 variants = product.get('variants') or []
                 for variant in variants:
-                    if not self.code_matches(variant.get('barcode'), ean):
+                    if not self.structured_matches(variant, ean):
                         continue
                     image = variant.get('featured_image') or ''
                     if isinstance(image, dict):
