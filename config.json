@@ -2,6 +2,8 @@
   "scanner": "/dev/input/by-id/DEIN-SCANNER-event-kbd",
   "scanner_gpio_trigger": false,
   "data_dir": "/var/lib/barcode-vorrat",
+  "web_trusted_networks": ["192.168.0.0/16"],
+  "web_trusted_hosts": [],
   "lcd_rst": 27,
   "lcd_dc": 25,
   "lcd_bl": 18,
