@@ -66,6 +66,7 @@ class Images:
         self.shops = shops
         self.stop = stop
         self.throttle = throttle
+        self.retry_at = None
         self.rate_db = self.root.parent / 'lookup-rate.sqlite3'
         if throttle:
             with closing(sqlite3.connect(self.rate_db)) as db, db:
@@ -100,6 +101,7 @@ class Images:
                 row = db.execute('SELECT next_request, paused_until FROM providers WHERE host=?',
                                  (host,)).fetchone() or (0, 0)
                 if row[1] > now:
+                    self.note_pause(row[1])
                     raise ProviderPaused(f'{host} pausiert, noch {int(row[1] - now)}s')
                 delay = row[0] - now
                 if delay <= 0:
@@ -111,6 +113,9 @@ class Images:
                     raise LookupCancelled()
             else:
                 time.sleep(delay)
+
+    def note_pause(self, until):
+        self.retry_at = min(self.retry_at, until) if self.retry_at is not None else until
 
     def request(self, url, **kwargs):
         host = self.provider(url)
@@ -130,6 +135,7 @@ class Images:
             with closing(sqlite3.connect(self.rate_db)) as db, db:
                 db.execute('UPDATE providers SET paused_until=MAX(paused_until, ?) WHERE host=?',
                            (until, host))
+            self.note_pause(until)
             logging.warning('Anbieter %s: HTTP %s, Pause bis %s', host, response.status_code,
                             time.strftime('%H:%M:%S', time.localtime(until)))
         return response
@@ -184,6 +190,7 @@ class Images:
         return dict(image_source=source, image_source_url=page, image_url=url)
 
     def lookup(self, ean, replace_image=False, preserve_shop_image=False):
+        self.retry_at = None
         logging.info('EAN %s: Produktsuche (Bild erneuern: %s)', ean, replace_image)
         shop, saved = self.shop_lookup(ean, replace_image) if self.shops else ({}, False)
         self.check_stop()
@@ -192,6 +199,10 @@ class Images:
         result = {**food, **shop}
         if (self.root / (ean + '.manual.jpg')).is_file():
             result.update(self.image_metadata('Manuell', '', ''))
+        if self.retry_at is not None and not (shop.get('name') and (saved or (
+                not replace_image and self.cached(ean)) or preserve_shop_image and self.cached(ean)
+                or (self.root / (ean + '.manual.jpg')).is_file())):
+            result['_lookup_retry_at'] = max(time.time() + 30, self.retry_at + 5)
         logging.info('EAN %s: Name=%s, Namensquelle=%s, neue Bildquelle=%s',
                      ean, result.get('name'), result.get('name_source'), result.get('image_source'))
         return result
@@ -286,7 +297,7 @@ class Images:
         for attr in ('data-gtin', 'data-ean', 'data-upc'):
             if root.has_attr(attr):
                 codes.append(str(root[attr]))
-        label = r'(?:ean(?:[- ]?(?:8|13))?|gtin(?:[- ]?(?:8|12|13|14))?|upc(?:[- ]?a)?|barcode)'
+        label = r'(?:ean(?:[- ]?(?:8|13|nummer|code))?|gtin(?:[- ]?(?:8|12|13|14))?|upc(?:[- ]?(?:a|code))?|barcode)'
         # Only visit text containing a code label, not every nested container.
         for value in root.find_all(string=re.compile(r'\b' + label + r'\b', re.I)):
             node = value.parent
@@ -295,12 +306,13 @@ class Images:
             for candidate in (node, node.parent):
                 if not candidate or candidate.name in ('body', 'html', '[document]'):
                     continue
-                value = candidate.get_text(' ', strip=True)
+                value = re.sub(r'[\u200e\u200f\u202a-\u202e\u2066-\u2069]', '',
+                               candidate.get_text(' ', strip=True))
                 if len(value) > 150:
                     continue
-                match = re.fullmatch(label + r'\s*:?\s*([0-9]{8,14})', value, re.I)
+                match = re.fullmatch(label + r'\s*:?\s*([0-9]{8,14}(?:[\s,;/]+[0-9]{8,14})*)', value, re.I)
                 if match:
-                    codes.append(match[1])
+                    codes.extend(re.findall(r'[0-9]{8,14}', match[1]))
                 elif re.fullmatch(label + r'\s*:?', value, re.I):
                     sibling = candidate.find_next_sibling()
                     if sibling:
@@ -311,6 +323,10 @@ class Images:
     def html_product(self, root, ean, detail=False):
         codes = self.labelled_codes(root)
         if not codes or not all(self.code_matches(code, ean) for code in codes):
+            if detail:
+                logging.info('EAN %s: HTML abgelehnt: %s', ean,
+                             'abweichende/mehrdeutige Codes ' + ', '.join(dict.fromkeys(codes))
+                             if codes else 'kein expliziter GTIN/EAN/UPC-Wert')
             return None
         # CSS selector lists return document order, not preference order.
         # Amazon often places shopping controls before the actual product title.
@@ -325,11 +341,17 @@ class Images:
             if name:
                 break
         if not name:
+            logging.info('EAN %s: HTML abgelehnt: kein gültiger Produkttitel', ean)
             return None
         images = []
         selectors = ('#landingImage, #imgBlkFront, [itemprop="image"], meta[property="og:image"]'
-                     if detail else '[itemprop="image"], img')
-        for node in root.select(selectors):
+                     if detail else 'img.s-image, [itemprop="image"], img[alt], img')
+        nodes = root.select(selectors)
+        if not detail:
+            preferred = root.select('img.s-image, [itemprop="image"]')
+            exact = [node for node in nodes if text_value(node.get('alt')).casefold() == name.casefold()]
+            nodes = preferred or exact or (nodes if len(nodes) == 1 else [])
+        for node in nodes:
             url = (node.get('data-old-hires') or node.get('content') or node.get('data-src')
                    or node.get('src') or node.get('href'))
             if url:
@@ -345,7 +367,41 @@ class Images:
         return dict(name=name, image=images,
                     brand=text_value(self.node_value(brand)) if brand else '')
 
-    def verified_products(self, root, ean, detail=False):
+    def search_cards(self, root):
+        # Scope evidence to one product card; never read GTIN from the whole result page.
+        return root.select('[data-gtin], [data-ean], [data-upc], [itemtype$="/Product"], '
+                           '[data-component-type="s-search-result"], .s-result-item[data-asin], '
+                           '[class*="productCard"], [class*="ProductCard"], '
+                           '[class*="product-card"], [class*="productListItem"], article')
+
+    def ranked_links(self, root, ean, host, source):
+        ranks = {}
+        # Product headings and product-specific GTIN evidence rank ahead of navigation links.
+        for anchor in root.select('a[href]'):
+            link = self.shop_link(host, source, anchor['href'])
+            if not link:
+                continue
+            score = 0
+            if anchor.find(['h2', 'h3']) or anchor.find_parent(['h2', 'h3']):
+                score += 20
+            if anchor.find('img') or text_value(anchor.get('title')):
+                score += 5
+            ranks[link] = max(ranks.get(link, -1), score)
+        for card in self.search_cards(root):
+            links = {link for anchor in card.select('a[href]')
+                     if (link := self.shop_link(host, source, anchor['href']))}
+            if len(links) != 1:
+                continue
+            link = next(iter(links))
+            codes = self.labelled_codes(card)
+            exact = bool(codes) and all(self.code_matches(code, ean) for code in codes)
+            score = 100 if exact else 10
+            if codes and not exact:
+                score = -10
+            ranks[link] = max(ranks.get(link, -1), score) if score >= 0 else score
+        return sorted(ranks, key=ranks.get, reverse=True)
+
+    def verified_products(self, root, ean, detail=False, host='', source=''):
         for script in root.select('script[type="application/ld+json"]'):
             try:
                 objects = json.loads(script.string or script.get_text())
@@ -357,14 +413,24 @@ class Images:
                 codes = [c for c in codes if c]
                 if codes and all(self.code_matches(code, ean) for code in codes):
                     yield product
+                elif detail:
+                    logging.info('EAN %s: JSON-LD abgelehnt (%s): %s', ean,
+                                 self.name_value(product.get('name')) or 'ohne Titel',
+                                 'abweichender Code' if codes else 'kein GTIN/EAN/UPC-Wert')
         if detail:
             product = self.html_product(root, ean, detail=True)
             if product:
                 yield product
         else:
-            for card in root.select('[data-gtin], [data-ean], [data-upc], [itemtype$="/Product"]'):
+            for card in self.search_cards(root):
+                links = {link for anchor in card.select('a[href]')
+                         if host and (link := self.shop_link(host, source, anchor['href']))}
+                if len(links) > 1:
+                    continue
                 product = self.html_product(card, ean)
                 if product:
+                    if links:
+                        product['_link'] = next(iter(links))
                     yield product
 
     def shop_lookup(self, ean, replace_image=False):
@@ -379,8 +445,9 @@ class Images:
             replace_image and not (self.root / (ean + '.manual.jpg')).is_file())
         for source, host, search in shops:
             started = time.monotonic()
+            checked = set()
             for code in self.search_codes(ean):
-                if time.monotonic() - started > 20:
+                if time.monotonic() - started > 60:
                     logging.info('EAN %s: %s Zeitlimit, nächste Quelle', ean, source)
                     break
                 search_url = host + search + code
@@ -388,22 +455,29 @@ class Images:
                 try:
                     soup = self.page(search_url)
                     direct = source == 'Tavato'
-                    links = [] if direct else list(dict.fromkeys(
-                        link for a in soup.select('a[href]')
-                        if (link := self.shop_link(host, source, a['href']))))
+                    links = [] if direct else self.ranked_links(soup, ean, host, source)
+                    links = [link for link in links if link not in checked][:max(0, 5 - len(checked))]
                     logging.info('EAN %s: %s %d Produktlinks gefunden', ean, source, len(links))
-                    for link, document in [(search_url, soup)] + [(link, None) for link in links[:2]]:
-                        if time.monotonic() - started > 20:
+                    for link, document in [(search_url, soup)] + [(link, None) for link in links]:
+                        if time.monotonic() - started > 60:
                             logging.info('EAN %s: %s Zeitlimit, nächste Quelle', ean, source)
                             break
                         try:
                             detail = direct or document is None
                             if document is None:
+                                checked.add(link)
+                                logging.info('EAN %s: %s prüft Detailseite %d/5: %s',
+                                             ean, source, len(checked), link)
                                 document = self.page(link)
-                            for product in self.verified_products(document, ean, detail):
+                            matches = list(self.verified_products(document, ean, detail, host, source))
+                            if not matches:
+                                logging.info('EAN %s: %s kein verifizierter Treffer: %s', ean, source, link)
+                            for product in matches:
                                 name = self.name_value(product.get('name'))
                                 if not name:
+                                    logging.info('EAN %s: %s Treffer ohne gültigen Titel: %s', ean, source, link)
                                     continue
+                                product_link = product.get('_link') or link
                                 images = product.get('image') or []
                                 if isinstance(images, (str, dict)):
                                     images = [images]
@@ -411,13 +485,14 @@ class Images:
                                     images = []
                                 urls = [(i.get('url') or i.get('contentUrl')) if isinstance(i, dict) else i
                                         for i in images[:5]]
-                                urls = [urljoin(link, u) for u in urls if isinstance(u, str) and u]
+                                urls = [urljoin(product_link, u) for u in urls if isinstance(u, str) and u]
                                 brand = product.get('brand')
-                                result = dict(name=name, source=source, source_url=link,
-                                              name_source=source, name_source_url=link,
+                                result = dict(name=name, source=source, source_url=product_link,
+                                              name_source=source, name_source_url=product_link,
                                               brand=text_value(brand.get('name') if isinstance(brand, dict) else brand))
                                 result = {key: value for key, value in result.items() if value}
-                                logging.info('EAN %s: %s verifizierter Treffer %s (%s)', ean, source, name, link)
+                                logging.info('EAN %s: %s verifizierter Treffer %s (%s), %d Bild-URLs',
+                                             ean, source, name, product_link, len(urls))
                                 if not fallback:
                                     fallback = result
                                 if not need_image:
@@ -425,7 +500,14 @@ class Images:
                                 image_url = self.cache_image(ean, urls, replace_image)
                                 if image_url:
                                     return {**result, **fallback,
-                                            **self.image_metadata(source, link, image_url)}, True
+                                            **self.image_metadata(source, product_link, image_url)}, True
+                                logging.info('EAN %s: %s kein neues Bild gespeichert: %s', ean, source, product_link)
+                        except ProviderPaused:
+                            raise
+                        except requests.HTTPError as error:
+                            if error.response is not None and error.response.status_code in (401, 403, 429, 503):
+                                raise
+                            logging.info('EAN %s: %s Produktseite %s nicht verfügbar: %s', ean, source, link, error)
                         except (requests.RequestException, ValueError, TypeError) as error:
                             logging.info('EAN %s: %s Produktseite %s nicht verfügbar: %s',
                                          ean, source, link, error)

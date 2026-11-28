@@ -36,7 +36,8 @@ class Store:
             CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value INTEGER NOT NULL);
             CREATE TABLE IF NOT EXISTS lookup_queue (
                 ean TEXT PRIMARY KEY, priority INTEGER NOT NULL, requested INTEGER NOT NULL,
-                running INTEGER NOT NULL DEFAULT 0
+                running INTEGER NOT NULL DEFAULT 0,
+                not_before REAL NOT NULL DEFAULT 0, retry_count INTEGER NOT NULL DEFAULT 0
             );
             CREATE TABLE IF NOT EXISTS lookup_history (
                 ean TEXT PRIMARY KEY, attempted REAL NOT NULL, status TEXT NOT NULL
@@ -44,6 +45,11 @@ class Store:
         """)
         with self.db:
             self.db.execute("BEGIN IMMEDIATE")
+            columns = {row[1] for row in self.db.execute('PRAGMA table_info(lookup_queue)')}
+            if 'not_before' not in columns:
+                self.db.execute('ALTER TABLE lookup_queue ADD COLUMN not_before REAL NOT NULL DEFAULT 0')
+            if 'retry_count' not in columns:
+                self.db.execute('ALTER TABLE lookup_queue ADD COLUMN retry_count INTEGER NOT NULL DEFAULT 0')
             if self.db.execute("SELECT 1 FROM sqlite_master WHERE name='inventory' AND type='table'").fetchone():
                 self.db.execute('INSERT OR IGNORE INTO products(ean) SELECT ean FROM inventory')
                 self.db.execute('INSERT INTO stock(ean, category_id, quantity) SELECT ean, 1, quantity FROM inventory')
@@ -57,7 +63,8 @@ class Store:
             # One request per EAN; higher priority can promote a pending or active job.
             self.db.execute("""
                 INSERT INTO lookup_queue(ean, priority, requested) VALUES (?, ?, ?)
-                ON CONFLICT(ean) DO UPDATE SET priority=excluded.priority, requested=excluded.requested
+                ON CONFLICT(ean) DO UPDATE SET priority=excluded.priority, requested=excluded.requested,
+                    not_before=0, retry_count=0
                 WHERE excluded.priority > lookup_queue.priority
             """, (ean, priority, time.time_ns()))
         return True
@@ -68,29 +75,40 @@ class Store:
 
     def claim_lookup(self):
         # Only the scanner service consumes the queue.
-        if not self.db.execute('SELECT 1 FROM lookup_queue WHERE running=0 LIMIT 1').fetchone():
+        if not self.db.execute('SELECT 1 FROM lookup_queue WHERE running=0 AND not_before<=? LIMIT 1',
+                               (time.time(),)).fetchone():
             return None
         with self.db:
             self.db.execute('BEGIN IMMEDIATE')
-            row = self.db.execute('SELECT * FROM lookup_queue WHERE running=0 '
-                                  'ORDER BY priority DESC, requested ASC LIMIT 1').fetchone()
+            row = self.db.execute('SELECT * FROM lookup_queue WHERE running=0 AND not_before<=? '
+                                  'ORDER BY priority DESC, requested ASC LIMIT 1', (time.time(),)).fetchone()
             if row:
                 self.db.execute('UPDATE lookup_queue SET running=1 WHERE ean=?', (row['ean'],))
         return dict(row) if row else None
 
-    def finish_lookup(self, ean, requested, status):
+    def finish_lookup(self, ean, requested, status, retry_at=None):
         with self.db:
             self.db.execute('BEGIN IMMEDIATE')
             self.db.execute('INSERT OR REPLACE INTO lookup_history VALUES (?, ?, ?)',
                             (ean, time.time(), status))
-            self.db.execute('DELETE FROM lookup_queue WHERE ean=? AND requested=?', (ean, requested))
+            row = self.db.execute('SELECT retry_count FROM lookup_queue WHERE ean=? AND requested=?',
+                                  (ean, requested)).fetchone()
+            if row and row[0] == 0 and retry_at is not None:
+                self.db.execute('UPDATE lookup_queue SET running=0, priority=0, not_before=?, retry_count=1 '
+                                'WHERE ean=? AND requested=?', (retry_at, ean, requested))
+            else:
+                self.db.execute('DELETE FROM lookup_queue WHERE ean=? AND requested=?', (ean, requested))
             # A higher-priority request arrived while an earlier job was running.
             self.db.execute('UPDATE lookup_queue SET running=0 WHERE ean=?', (ean,))
 
     def lookup_state(self, ean):
-        row = self.db.execute('SELECT running FROM lookup_queue WHERE ean=?', (ean,)).fetchone()
+        row = self.db.execute('SELECT running, not_before FROM lookup_queue WHERE ean=?', (ean,)).fetchone()
         if row:
-            return 'Produktsuche läuft …' if row[0] else 'Produktsuche in Warteschlange …'
+            if row[0]:
+                return 'Produktsuche läuft …'
+            if row[1] > time.time():
+                return 'Weitere Suche ab ' + time.strftime('%d.%m. %H:%M', time.localtime(row[1]))
+            return 'Produktsuche in Warteschlange …'
         row = self.db.execute('SELECT status FROM lookup_history WHERE ean=?', (ean,)).fetchone()
         return row[0] if row else ''
 

@@ -339,12 +339,16 @@ class App:
             job = self.pending.pop(ean, None)
             if ean == self.indexing_product:
                 self.indexing_product = None
+            retry_at = metadata.pop('_lookup_retry_at', None)
             if metadata:
                 self.store.save_metadata(ean, metadata)
             else:
                 self.store.revision += 1
             if job:
-                self.store.finish_lookup(ean, job['requested'], status)
+                self.store.finish_lookup(ean, job['requested'], status, retry_at=retry_at)
+                if retry_at is not None and job.get('retry_count', 0) == 0:
+                    logging.info('EAN %s: erneute Suche frühestens %s', ean,
+                                 time.strftime('%d.%m. %H:%M:%S', time.localtime(retry_at)))
             if self.screen == 'detail' and ean == self.selected[0]:
                 self.detail_lookup_message = self.store.lookup_state(ean)
         elif kind == 'scan':
