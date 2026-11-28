@@ -207,6 +207,42 @@ class ProductLookupTests(unittest.TestCase):
             result = self.images.lookup(EAN, replace_image=True)
         self.assertEqual(result['_lookup_retry_at'], 2005)
 
+    def test_web_search_verifies_product_and_uses_merchant_image(self):
+        images = Images(self.images.root, web_search={'enabled': True, 'api_key': 'test'})
+        link = 'https://www.cocowoods.cz/de/nudeln/'
+        photo = 'https://cdn.myshoptet.com/nudeln.jpg'
+
+        def download(url, limit, **kwargs):
+            if url == link:
+                return ('<h1>Reisbandnudeln 400 g</h1><p>EAN: ' + EAN +
+                        '</p><meta property="og:image" content="' + photo + '">').encode()
+            self.assertEqual(url, photo)
+            return jpeg()
+
+        with patch.object(images, 'web_results', return_value=[link]), \
+                patch.object(images, 'download', side_effect=download):
+            result, saved = images.web_lookup(EAN, True)
+        self.assertTrue(saved)
+        self.assertEqual(result['image_source'], 'Websuche')
+        self.assertEqual(result['image_source_url'], link)
+        self.assertEqual(result['image_url'], photo)
+
+    def test_web_search_rejects_unverified_and_unknown_addresses(self):
+        images = Images(self.images.root, web_search={'enabled': True, 'api_key': 'test'})
+        self.assertFalse(images.approved_url('https://127.0.0.1/test', images.web_hosts))
+        self.assertFalse(images.approved_url('https://chao-asia.de.evil.test/', images.web_hosts))
+        self.assertFalse(images.approved_url('https://chao-asia.de@evil.test/', images.web_hosts))
+        with patch.object(images, 'web_results', return_value=['https://chao-asia.de/test']), \
+                patch.object(images, 'download', return_value=b'<h1>Other item</h1>'):
+            self.assertEqual(images.web_lookup(EAN), ({}, False))
+
+    def test_web_search_monthly_limit_is_persistent(self):
+        config = {'enabled': True, 'api_key': 'test', 'monthly_limit': 1}
+        first = Images(self.images.root, web_search=config)
+        self.assertTrue(first.reserve_web_query())
+        second = Images(self.images.root, web_search=config)
+        self.assertFalse(second.reserve_web_query())
+
     def test_verified_search_card(self):
         page = html('<div data-ean="' + EAN + '"><h2>Nori</h2>'
                     '<img src="' + PHOTO + '"></div>')

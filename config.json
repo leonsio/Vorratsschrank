@@ -19,6 +19,12 @@
   "uart_gap_ms": 200,
   "lookup_contact": "",
   "shop_lookup": true,
+  "web_search": {
+    "enabled": false,
+    "api_key": "",
+    "monthly_limit": 900,
+    "allowed_hosts": []
+  },
   "rest": {
     "enabled": false,
     "host": "127.0.0.1",

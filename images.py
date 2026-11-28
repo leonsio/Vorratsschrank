@@ -59,18 +59,45 @@ class ProviderPaused(requests.RequestException):
     pass
 
 
+# Search results are untrusted: only fetch approved public merchant hosts.
+WEB_SEARCH_HOSTS = (
+    'chao-asia.de', 'cocowoods.cz', 'edeka-foodservice.de',
+    'asiatischer-lebensmittelladen.de', 'asian-house-himalaya.de',
+    'kizuna-trade.de', 'kocket.de', 'dae-yang.online', 'tavato.de',
+    'idealo.de', 'amazon.de', 'kaufland.de',
+)
+WEB_IMAGE_HOSTS = ('cdn.shopify.com', 'cdn.myshoptet.com', 'm.media-amazon.com',
+                   'cdn.idealo.com', 'cdn.idealo.de', 'media.kaufland.de')
+
+
 class Images:
-    def __init__(self, directory, contact='', shops=True, *, throttle=False, stop=None):
+    def __init__(self, directory, contact='', shops=True, *, throttle=False, stop=None,
+                 web_search=None):
         self.root = Path(directory)
         self.root.mkdir(parents=True, exist_ok=True)
         self.shops = shops
         self.stop = stop
         self.throttle = throttle
         self.retry_at = None
+        search = web_search if isinstance(web_search, dict) else {}
+        self.web_key = str(search.get('api_key') or '').strip() if search.get('enabled') is True else ''
+        self.web_enabled = search.get('enabled') is True
+        self.web_limit = search.get('monthly_limit', 900)
+        if type(self.web_limit) is not int or self.web_limit < 0:
+            self.web_limit = 900
+        extra = search.get('allowed_hosts', [])
+        self.web_hosts = set(WEB_SEARCH_HOSTS)
+        if isinstance(extra, list):
+            self.web_hosts.update(host.lower().removeprefix('www.') for host in extra
+                                  if isinstance(host, str) and re.fullmatch(r'[a-zA-Z0-9-]+(?:\.[a-zA-Z0-9-]+)+', host)
+                                  and not host.rsplit('.', 1)[-1].isdigit())
         self.rate_db = self.root.parent / 'lookup-rate.sqlite3'
-        if throttle:
+        if throttle or self.web_enabled:
             with closing(sqlite3.connect(self.rate_db)) as db, db:
                 db.execute('CREATE TABLE IF NOT EXISTS providers (host TEXT PRIMARY KEY, next_request REAL NOT NULL, paused_until REAL NOT NULL)')
+                db.execute('CREATE TABLE IF NOT EXISTS web_usage (month TEXT PRIMARY KEY, calls INTEGER NOT NULL)')
+        if self.web_enabled and not self.web_key:
+            logging.warning('Brave-Websuche aktiviert, aber API-Schlüssel fehlt')
         self.session = requests.Session()
         self.session.headers['User-Agent'] = (
             f'BarcodeVorrat/2.0 ({contact or "private Raspberry Pi inventory"})')
@@ -140,7 +167,7 @@ class Images:
                             time.strftime('%H:%M:%S', time.localtime(until)))
         return response
 
-    def download(self, url, limit):
+    def download(self, url, limit, *, approved_hosts=None):
         host = urlsplit(url).hostname or ''
         # Use browser-compatible content negotiation for shop HTML only.
         # Keep the application/contact User-Agent for Open Food Facts.
@@ -152,7 +179,14 @@ class Images:
                 'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
                 'Accept-Language': 'de-DE,de;q=0.9,en;q=0.8',
             }
-        with self.request(url, headers=headers, timeout=(3, 4), stream=True) as response:
+        options = dict(headers=headers, timeout=(3, 4), stream=True)
+        if approved_hosts is not None:
+            if not self.approved_url(url, approved_hosts):
+                raise ValueError('Nicht freigegebene Zieladresse')
+            options['allow_redirects'] = False
+        with self.request(url, **options) as response:
+            if approved_hosts is not None and 300 <= response.status_code < 400:
+                raise ValueError('Weiterleitung bei Websuch-Treffer nicht erlaubt')
             deadline = time.monotonic() + 8
             logging.debug('HTTP %s: %s', response.status_code, url)
             response.raise_for_status()
@@ -169,7 +203,7 @@ class Images:
     def cached(self, ean):
         return product_image(self.root, ean).is_file()
 
-    def cache_image(self, ean, urls, replace_image=False):
+    def cache_image(self, ean, urls, replace_image=False, *, approved_hosts=None):
         """Return the downloaded URL, not a cache hit."""
         target = self.root / (ean + '.jpg')
         if product_image(self.root, ean) != target or (target.is_file() and not replace_image):
@@ -178,7 +212,9 @@ class Images:
             if urlsplit(url).scheme != 'https':
                 continue
             try:
-                save_jpeg(self.download(url, 4_000_000), target)
+                data = (self.download(url, 4_000_000) if approved_hosts is None else
+                        self.download(url, 4_000_000, approved_hosts=approved_hosts))
+                save_jpeg(data, target)
                 logging.info('EAN %s: Bild gespeichert: %s', ean, url)
                 return url
             except (requests.RequestException, ValueError, OSError, Image.DecompressionBombError) as error:
@@ -193,6 +229,13 @@ class Images:
         self.retry_at = None
         logging.info('EAN %s: Produktsuche (Bild erneuern: %s)', ean, replace_image)
         shop, saved = self.shop_lookup(ean, replace_image) if self.shops else ({}, False)
+        self.check_stop()
+        need_image = not self.cached(ean) or (replace_image and not
+                     (self.root / (ean + '.manual.jpg')).is_file())
+        if self.shops and self.web_key and not (shop.get('name') and (saved or not need_image)):
+            found, web_saved = self.web_lookup(ean, replace_image)
+            shop = {**found, **shop}
+            saved = saved or web_saved
         self.check_stop()
         food = self.food_lookup(ean, replace_image, allow_image=not saved and not (
             preserve_shop_image and self.cached(ean)))
@@ -549,6 +592,125 @@ class Images:
                 logging.info('EAN %s: %s API kein weiterer vollständiger Treffer', ean, source)
             except (requests.RequestException, ValueError, TypeError, AttributeError) as error:
                 logging.info('EAN %s: %s API nicht verfügbar: %s', ean, source, error)
+        return fallback, False
+
+    @staticmethod
+    def approved_url(url, hosts):
+        try:
+            parsed = urlsplit(url)
+            host = (parsed.hostname or '').lower()
+            return (parsed.scheme == 'https' and parsed.username is None and parsed.password is None
+                    and parsed.port in (None, 443) and
+                    (host in hosts or host.removeprefix('www.') in hosts))
+        except (ValueError, TypeError):
+            return False
+
+    def reserve_web_query(self):
+        month = time.strftime('%Y-%m', time.gmtime())
+        with closing(sqlite3.connect(self.rate_db)) as db, db:
+            db.execute('BEGIN IMMEDIATE')
+            used = db.execute('SELECT calls FROM web_usage WHERE month=?', (month,)).fetchone()
+            count = used[0] if used else 0
+            if count >= self.web_limit:
+                logging.info('Brave-Websuche: Monatslimit %d erreicht', self.web_limit)
+                return False
+            db.execute('INSERT OR REPLACE INTO web_usage VALUES (?, ?)', (month, count + 1))
+            return True
+
+    def web_results(self, ean):
+        # One API request per lookup; never send inventory details or credentials to merchants.
+        url = 'https://api.search.brave.com/res/v1/web/search'
+        self.check_stop()
+        if not self.reserve_web_query():
+            return []
+        query = '"' + self.search_codes(ean)[0] + '"'
+        logging.info('EAN %s: Brave-Websuche %s', ean, query)
+        with self.request(url, params={'q': query, 'country': 'DE', 'search_lang': 'de', 'count': 10},
+                          headers={'X-Subscription-Token': self.web_key,
+                                   'Accept': 'application/json'},
+                          timeout=(3, 8), allow_redirects=False) as response:
+            if response.status_code != 200:
+                response.raise_for_status()
+                return []
+            result = response.json()
+        rows = result.get('web', {}).get('results', [])
+        return list(dict.fromkeys(row['url'] for row in rows
+                                  if isinstance(row, dict) and isinstance(row.get('url'), str)
+                                  and self.approved_url(row['url'], self.web_hosts)))
+
+    def web_lookup(self, ean, replace_image=False):
+        fallback = {}
+        need_image = not self.cached(ean) or (replace_image and not
+                     (self.root / (ean + '.manual.jpg')).is_file())
+        try:
+            links = self.web_results(ean)
+        except (requests.RequestException, ValueError, TypeError, AttributeError) as error:
+            logging.info('EAN %s: Brave-Websuche nicht verfügbar: %s', ean, error)
+            return {}, False
+        logging.info('EAN %s: Brave-Websuche %d freigegebene Treffer', ean, len(links))
+        started = time.monotonic()
+        for link in links[:5]:
+            if time.monotonic() - started > 60:
+                break
+            self.check_stop()
+            host = urlsplit(link).hostname or ''
+            logging.info('EAN %s: Websuche prüft %s', ean, link)
+            try:
+                # A Shopify result can provide an exact variant barcode via its public product API.
+                product_link = urlsplit(link)
+                products = []
+                if re.fullmatch(r'/products/[a-zA-Z0-9_-]+/?', product_link.path):
+                    api_url = 'https://' + host + product_link.path.rstrip('/') + '.js'
+                    try:
+                        data = json.loads(self.download(api_url, 1_500_000, approved_hosts=self.web_hosts))
+                        variants = data.get('variants') or []
+                        for variant in variants:
+                            if not self.code_matches(variant.get('barcode'), ean):
+                                continue
+                            image = variant.get('featured_image') or ''
+                            if isinstance(image, dict):
+                                image = image.get('src') or image.get('url') or ''
+                            images = [image] if image else (
+                                [data.get('featured_image')] + (data.get('images') or [])
+                                if len(variants) == 1 else [])
+                            products.append(dict(name=data.get('title'), brand=data.get('vendor'),
+                                                 image=images))
+                    except (requests.RequestException, ValueError, TypeError, AttributeError):
+                        pass
+                if not products:
+                    raw = self.download(link, 3_000_000, approved_hosts=self.web_hosts)
+                    document = BeautifulSoup(raw, 'html.parser')
+                    products = list(self.verified_products(document, ean, detail=True))
+                for product in products:
+                    name = self.name_value(product.get('name'))
+                    if not name:
+                        continue
+                    brand = product.get('brand')
+                    data = dict(name=name, name_source='Websuche', name_source_url=link,
+                                source='Websuche', source_url=link,
+                                brand=text_value(brand.get('name') if isinstance(brand, dict) else brand))
+                    data = {k: v for k, v in data.items() if v}
+                    if not fallback:
+                        fallback = data
+                    logging.info('EAN %s: Websuche verifizierter Treffer %s (%s)', ean, name, link)
+                    if not need_image:
+                        return fallback, False
+                    images = product.get('image') or []
+                    if isinstance(images, (str, dict)):
+                        images = [images]
+                    if not isinstance(images, list):
+                        images = []
+                    urls = [(i.get('url') or i.get('contentUrl')) if isinstance(i, dict) else i
+                            for i in images[:5]]
+                    urls = [urljoin(link, u) for u in urls if isinstance(u, str) and u]
+                    saved = self.cache_image(ean, urls, replace_image,
+                                             approved_hosts=self.web_hosts | set(WEB_IMAGE_HOSTS))
+                    if saved:
+                        return {**data, **fallback, **self.image_metadata('Websuche', link, saved)}, True
+                if not products:
+                    logging.info('EAN %s: Websuch-Treffer ohne bestätigten Barcode: %s', ean, link)
+            except (requests.RequestException, ValueError, TypeError, AttributeError) as error:
+                logging.info('EAN %s: Websuch-Treffer nicht nutzbar %s: %s', ean, link, error)
         return fallback, False
 
     @staticmethod

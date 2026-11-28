@@ -569,7 +569,7 @@ def main():
     events, stop = queue.Queue(), threading.Event()
     app = App(Store(root/'inventory.sqlite3'),
               Images(root/'images', config.get('lookup_contact', ''), config.get('shop_lookup', True),
-                     throttle=True, stop=stop), events)
+                     throttle=True, stop=stop, web_search=config.get('web_search')), events)
     if args.preview:
         app.render().save('preview.png')
         app.pool.shutdown()
