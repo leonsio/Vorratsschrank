@@ -456,8 +456,8 @@ class Images:
                     soup = self.page(search_url)
                     direct = source == 'Tavato'
                     links = [] if direct else self.ranked_links(soup, ean, host, source)
-                    links = [link for link in links if link not in checked][:max(0, 5 - len(checked))]
                     logging.info('EAN %s: %s %d Produktlinks gefunden', ean, source, len(links))
+                    links = [link for link in links if link not in checked][:max(0, 5 - len(checked))]
                     for link, document in [(search_url, soup)] + [(link, None) for link in links]:
                         if time.monotonic() - started > 60:
                             logging.info('EAN %s: %s Zeitlimit, nächste Quelle', ean, source)
@@ -477,7 +477,7 @@ class Images:
                                 if not name:
                                     logging.info('EAN %s: %s Treffer ohne gültigen Titel: %s', ean, source, link)
                                     continue
-                                product_link = product.get('_link') or link
+                                product_link = self.shop_link(host, source, product.get('_link', '')) or link
                                 images = product.get('image') or []
                                 if isinstance(images, (str, dict)):
                                     images = [images]

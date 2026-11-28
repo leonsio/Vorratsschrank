@@ -158,6 +158,55 @@ class ProductLookupTests(unittest.TestCase):
         page = html('<h1>Falsches Produkt</h1><input value="' + EAN + '">')
         self.assertEqual(list(self.images.verified_products(page, EAN, detail=True)), [])
 
+    def test_amazon_card_with_labelled_upc_is_used_directly(self):
+        page = html('<div data-component-type="s-search-result">'
+                    '<a href="/dp/B123456789"><h2>Reisbandnudeln</h2></a>'
+                    '<span>EAN: ' + EAN + '</span>'
+                    '<img class="s-image" src="' + PHOTO + '"></div>')
+        with patch.object(self.images, 'page', return_value=page) as load, \
+                patch.object(self.images, 'download', return_value=jpeg()):
+            results = list(self.images.verified_products(
+                page, EAN, host='https://www.amazon.de', source='Amazon'))
+        self.assertEqual(results[0]['name'], 'Reisbandnudeln')
+        self.assertEqual(results[0]['image'], [PHOTO])
+        self.assertEqual(results[0]['_link'], 'https://www.amazon.de/dp/B123456789')
+        load.assert_not_called()
+
+    def test_ranking_prefers_matching_code_and_product_heading(self):
+        page = html('<a href="/preisvergleich/OffersOfProduct/1.html">Navigation</a>'
+                    '<h2><a href="/preisvergleich/OffersOfProduct/2.html">Titel</a></h2>'
+                    '<article><a href="/preisvergleich/OffersOfProduct/3.html">Treffer</a>'
+                    '<span>EAN: ' + EAN + '</span></article>')
+        links = self.images.ranked_links(page, EAN, 'https://www.idealo.de', 'idealo')
+        self.assertTrue(links[0].endswith('/3.html'))
+        self.assertTrue(links[1].endswith('/2.html'))
+
+    def test_third_detail_page_can_supply_image(self):
+        def page(url):
+            if 'MainSearchProductCategory' in url:
+                return html(''.join('<a href="/preisvergleich/OffersOfProduct/%d.html">Artikel</a>' % i
+                                    for i in range(1, 7)))
+            if url.endswith('/3.html'):
+                return html('<h1>Reisbandnudeln</h1><p>EAN: ' + EAN + '</p>'
+                            '<meta property="og:image" content="' + PHOTO + '">')
+            return html('<h1>Anderer Artikel</h1>')
+        with patch.object(self.images, 'page', side_effect=page) as load, \
+                patch.object(self.images, 'download', return_value=jpeg()):
+            result, saved = self.images.shop_lookup(EAN)
+        self.assertTrue(saved)
+        self.assertEqual(result['image_url'], PHOTO)
+        self.assertEqual(load.call_count, 4)
+
+    def test_incomplete_shop_result_schedules_retry(self):
+        def shop(ean, replace_image):
+            self.images.note_pause(2000)
+            return {}, False
+        with patch('images.time.time', return_value=1000), \
+                patch.object(self.images, 'shop_lookup', side_effect=shop), \
+                self.food(product_name_de='Reisbandnudeln'):
+            result = self.images.lookup(EAN, replace_image=True)
+        self.assertEqual(result['_lookup_retry_at'], 2005)
+
     def test_verified_search_card(self):
         page = html('<div data-ean="' + EAN + '"><h2>Nori</h2>'
                     '<img src="' + PHOTO + '"></div>')

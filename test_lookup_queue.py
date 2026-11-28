@@ -49,6 +49,24 @@ class SharedQueueTests(unittest.TestCase):
         self.assertEqual((second['ean'], second['priority']), (EAN, 3))
         self.assertNotEqual(first['requested'], second['requested'])
 
+    def test_delayed_retry_does_not_block_other_jobs_and_runs_once(self):
+        with patch('store.time.time', return_value=1000):
+            self.web.request_lookup(EAN, 3)
+            job = self.scanner.claim_lookup()
+            self.scanner.finish_lookup(EAN, job['requested'], 'Teilweise', retry_at=1100)
+            self.web.request_lookup(OTHER, 1)
+            other = self.scanner.claim_lookup()
+            self.assertEqual(other['ean'], OTHER)
+            self.scanner.finish_lookup(OTHER, other['requested'], 'Fertig')
+            self.assertIsNone(self.scanner.claim_lookup())
+            self.assertIn('Weitere Suche ab', self.web.lookup_state(EAN))
+        with patch('store.time.time', return_value=1100):
+            retry = self.scanner.claim_lookup()
+            self.assertEqual(retry['ean'], EAN)
+            self.assertEqual(retry['retry_count'], 1)
+            self.scanner.finish_lookup(EAN, retry['requested'], 'Teilweise', retry_at=1200)
+            self.assertFalse(self.web.lookup_queued(EAN))
+
     def test_restart_recovers_running_job_and_history(self):
         self.scanner.request_lookup(EAN, 3)
         job = self.scanner.claim_lookup()
