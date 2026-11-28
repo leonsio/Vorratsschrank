@@ -778,7 +778,9 @@ class Images:
             with closing(sqlite3.connect(self.rate_db)) as db, db:
                 db.execute('UPDATE kwery_usage SET reserved=MAX(0,reserved-?) WHERE id=1', (1-charged,))
 
-    def kwery_job(self, source, code):
+    def kwery_job(self, source, code, deadline=None):
+        if deadline is None:
+            deadline = time.monotonic() + 120
         state, cached = self.kwery_cached(source, code)
         if state in ('found', 'miss'):
             logging.info('EAN %s: Kwery/%s lokaler Cache (%s)', code, source, state)
@@ -793,7 +795,7 @@ class Images:
         if pending and not re.fullmatch(r'[A-Za-z0-9_-]{1,128}', job_id):
             self.kwery_save(source, code, 'error', {})
             return 'error', {}
-        if pending and time.time() - cached.get('created', 0) > 86400:
+        if pending and time.time() - cached.get('created', 0) > 72 * 3600:
             self.kwery_save(source, code, 'error', {})
             return 'error', {}
         if not pending:
@@ -804,8 +806,8 @@ class Images:
             self.kwery_save(source, code, 'error', {})
         try:
             if pending:
-                response = self.request(base + '/' + job_id, params={'wait': 10}, headers=headers,
-                                        timeout=(3, 18), allow_redirects=False)
+                response = self.request(base + '/' + job_id, params={'wait': 20}, headers=headers,
+                                        timeout=(3, 28), allow_redirects=False)
             else:
                 logging.info('EAN %s: Kwery/%s GTIN-Suche', code, source)
                 response = self.request(base, method='POST', headers=headers,
@@ -831,17 +833,47 @@ class Images:
             rows = data.get('results') or []
             if not rows:
                 job = data.get('job') or {}
-                job_id = job.get('_id', job_id)
-                if isinstance(job_id, str) and re.fullmatch(r'[A-Za-z0-9_-]{1,128}', job_id):
-                    self.kwery_save(source, code, 'pending', {
-                        'job_id': job_id, 'created': cached.get('created', time.time())})
-                    logging.info('EAN %s: Kwery/%s Job wartet auf Ergebnis', code, source)
-                    # Poll the same job once during the current explicit lookup.
-                    if not pending:
-                        return self.kwery_job(source, code)
-                    self.note_pause(time.time() + 30)
+                job_id = job.get('_id') or data.get('job_id') or job_id
+                status = job.get('status') or data.get('status') or 'unbekannt'
+                if not isinstance(job_id, str) or not re.fullmatch(r'[A-Za-z0-9_-]{1,128}', job_id):
+                    logging.info('EAN %s: Kwery/%s keine Job-ID', code, source)
+                    return 'error', {}
+                self.kwery_save(source, code, 'pending', {
+                    'job_id': job_id, 'created': cached.get('created', time.time())})
+                logging.info('EAN %s: Kwery/%s Job %s Status=%s', code, source, job_id, status)
+                if status == 'finished':
+                    # A status response can be finished without inline results.
+                    with self.request(base + '/' + job_id + '/download', headers=headers,
+                                      timeout=(3, 15), allow_redirects=False) as download:
+                        if download.status_code != 200:
+                            download.raise_for_status()
+                            return 'pending', {}
+                        details = download.json()
+                    if details.get('error'):
+                        logging.info('EAN %s: Kwery/%s Download fehlgeschlagen', code, source)
+                        return 'pending', {}
+                    rows = details.get('results') or []
+                    if not rows:
+                        logging.info('EAN %s: Kwery/%s Download noch ohne Ergebnis', code, source)
+                        return 'pending', {}
+                    # Keep billing information supplied by the status response.
+                    data = {**data, **details, 'job': job, 'results': rows}
+                elif status in ('failed', 'cancelled', 'canceled', 'error'):
+                    self.kwery_save(source, code, 'error', {})
+                    return 'error', {}
+                elif time.monotonic() < deadline:
+                    # Same job, never another paid submission. The provider rate
+                    # limiter spaces status requests; bound recursion when disabled.
+                    if not self.throttle:
+                        if self.stop is not None:
+                            if self.stop.wait(2):
+                                raise LookupCancelled()
+                        else:
+                            time.sleep(2)
+                    return self.kwery_job(source, code, deadline)
+                else:
+                    logging.info('EAN %s: Kwery/%s noch nicht fertig; manuellen Refresh zum Fortsetzen nutzen', code, source)
                     return 'pending', {}
-                return 'error', {}
             # Only one returned entry may match the submitted source and GTIN.
             matching = [r for r in rows if isinstance(r, dict) and isinstance(r.get('query'), dict)
                         and r['query'].get('source') == source and r['query'].get('country') == 'de'
@@ -849,24 +881,39 @@ class Images:
                         and self.code_matches(r['query'].get('value'), code)]
             self.kwery_settle(data)
             if len(matching) != 1 or matching[0].get('success') is not True:
+                logging.info('EAN %s: Kwery/%s keine passende erfolgreiche Antwort (Treffer=%d, Grund=%s)',
+                             code, source, len(matching),
+                             text_value(matching[0].get('reason')) if len(matching) == 1 else '')
                 self.kwery_save(source, code, 'error', {})
                 return 'error', {}
             row = matching[0]
             content = row.get('content')
             if row.get('reason') == 'not found':
-                self.kwery_save(source, code, 'miss', {})
+                logging.info('EAN %s: Kwery/%s kein Produkt vorhanden', code, source)
+                self.kwery_save(source, code, 'miss', {'reason': 'not found'})
                 return 'miss', {}
             if not isinstance(content, dict):
                 self.kwery_save(source, code, 'error', {})
                 return 'error', {}
             trust = row.get('trust') or {}
             identity = (trust.get('components') or {}).get('identity')
-            # GTIN must occur in the returned product, not just in the echoed query.
-            if (not self.code_matches(content.get('gtin'), code) or
-                    not self.name_value(content.get('name')) or
-                    (type(identity) in (int, float) and identity < .8)):
-                logging.info('EAN %s: Kwery/%s Treffer abgelehnt (GTIN/Titel/Identität)', code, source)
-                self.kwery_save(source, code, 'miss', {})
+            # Kwery documents 0.7 as the neutral first-observation identity score.
+            # An echoed query is not independent proof; keep the exact GTIN gate.
+            gtin = content.get('gtin')
+            name = self.name_value(content.get('name'))
+            reasons = []
+            if not self.code_matches(gtin, code):
+                reasons.append('GTIN fehlt' if not gtin else 'GTIN weicht ab')
+            if not name:
+                reasons.append('Titel fehlt')
+            if type(identity) in (int, float) and identity < .7:
+                reasons.append('Identität unter 0,7')
+            logging.info('EAN %s: Kwery/%s Antwort GTIN=%s, Titel=%s, Identität=%s, Bild=%s',
+                         code, source, text_value(str(gtin), 40), name, identity,
+                         bool(content.get('image_url') or content.get('image_urls')))
+            if reasons:
+                logging.info('EAN %s: Kwery/%s Treffer abgelehnt: %s', code, source, ', '.join(reasons))
+                self.kwery_save(source, code, 'miss', {'reason': ', '.join(reasons)})
                 return 'miss', {}
             # Store only relevant product fields, not thousands of seller offers.
             keys = ('gtin', 'name', 'url', 'product_id', 'brand_name', 'manufacturer',
@@ -932,8 +979,9 @@ class Images:
                 result['kwery_description'] = content['description_text']
             if not result.get('kwery_categories') and content.get('category'):
                 result['kwery_categories'] = content['category']
-            result['kwery_price'] = ((content.get('buybox') or {}).get('price')
-                                     if source == 'amazon' else content.get('price_min'))
+            buybox = content.get('buybox')
+            result['kwery_price'] = (buybox.get('price') if source == 'amazon' and isinstance(buybox, dict)
+                                     else content.get('price_min'))
             result.update(kwery_trust_score=payload.get('trust_score'), kwery_identity=payload.get('identity'),
                           kwery_observed_at=payload.get('observed_at'))
             if content.get('brand_name'):

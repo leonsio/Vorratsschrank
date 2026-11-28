@@ -316,6 +316,41 @@ class ProductLookupTests(unittest.TestCase):
         self.assertTrue(images.kwery_balance_disabled)
         self.assertFalse(images.kwery_balance_due())
 
+    def test_kwery_finished_status_downloads_existing_job(self):
+        images = Images(self.images.root, kwery={'enabled': True, 'api_key': 'test'})
+        images.kwery_reserve()
+        images.kwery_save('idealo', EAN, 'pending', {'job_id': 'abc', 'created': 1000})
+        status = {'error': False, 'job': {'_id': 'abc', 'status': 'finished', 'credits_charged': 1}}
+        result = {'results': [{'query': {'source': 'idealo', 'country': 'de', 'key': 'gtin', 'value': EAN},
+                               'success': True, 'content': {'gtin': EAN, 'name': 'Nori'},
+                               'trust': {'components': {'identity': .7}}}]}
+        responses = []
+        for body in (status, result):
+            r = Mock(status_code=200)
+            r.__enter__ = Mock(return_value=r)
+            r.__exit__ = Mock(return_value=False)
+            r.json.return_value = body
+            responses.append(r)
+        with patch('images.time.time', return_value=1001), \
+                patch.object(images, 'request', side_effect=responses) as req:
+            state, data = images.kwery_job('idealo', EAN)
+        self.assertEqual(state, 'found')
+        self.assertEqual(data['content']['name'], 'Nori')
+        self.assertTrue(req.call_args_list[1].args[0].endswith('/abc/download'))
+        self.assertEqual(read_kwery_usage(images.rate_db)['jobs'], 1)
+
+    def test_kwery_rejects_mismatched_gtin_even_with_high_identity(self):
+        images = Images(self.images.root, kwery={'enabled': True, 'api_key': 'test'})
+        r = Mock(status_code=200)
+        r.__enter__ = Mock(return_value=r)
+        r.__exit__ = Mock(return_value=False)
+        r.json.return_value = {'results': [{'query': {'source': 'amazon', 'country': 'de',
+            'key': 'gtin', 'value': EAN}, 'success': True, 'content': {'gtin': WRONG, 'name': 'Nori'},
+            'trust': {'components': {'identity': 1}}}]}
+        with patch.object(images, 'request', return_value=r):
+            self.assertEqual(images.kwery_job('amazon', EAN)[0], 'miss')
+        self.assertIn('GTIN weicht ab', images.kwery_cached('amazon', EAN)[1]['reason'])
+
     def test_verified_search_card(self):
         page = html('<div data-ean="' + EAN + '"><h2>Nori</h2>'
                     '<img src="' + PHOTO + '"></div>')
