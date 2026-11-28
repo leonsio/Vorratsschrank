@@ -314,8 +314,12 @@ class App:
         self.pending[ean] = job
         item = self.store.product(ean)
         keep_shop_image = item.get('image_source') not in (None, '', 'Open Food Facts', 'Unbekannt (Altbestand)')
-        future = self.pool.submit(self.images.lookup, ean, replace_image=job['priority'] != 1,
-                                  preserve_shop_image=keep_shop_image)
+        options = dict(replace_image=job['priority'] != 1, preserve_shop_image=keep_shop_image)
+        if self.images.kwery_key:
+            # Do not use paid calls on already complete, verified shop products.
+            options['allow_kwery'] = (not self.lookup_complete(ean) or not keep_shop_image
+                                      or item.get('name_source') in (None, '', 'Open Food Facts'))
+        future = self.pool.submit(self.images.lookup, ean, **options)
 
         def done(task):
             try:
@@ -569,7 +573,8 @@ def main():
     events, stop = queue.Queue(), threading.Event()
     app = App(Store(root/'inventory.sqlite3'),
               Images(root/'images', config.get('lookup_contact', ''), config.get('shop_lookup', True),
-                     throttle=True, stop=stop, web_search=config.get('web_search')), events)
+                     throttle=True, stop=stop, web_search=config.get('web_search'),
+                     kwery=config.get('kwery')), events)
     if args.preview:
         app.render().save('preview.png')
         app.pool.shutdown()

@@ -25,7 +25,7 @@ from urllib.parse import parse_qs, urlsplit
 
 from PIL import Image
 
-from images import product_image, save_jpeg
+from images import product_image, save_jpeg, KWERY_LABELS, kwery_display
 from inventory_api import apply_inventory_action
 from store import Store, valid_ean
 
@@ -324,6 +324,8 @@ class Admin(BaseHTTPRequestHandler):
             ('food_source', 'Lebensmitteldaten'), ('image_source', 'Bildquelle'),
             ('image_source_url', 'Bild-Produktseite'), ('image_url', 'Bild-URL'),
         ) if item.get(key))
+        info += ''.join(f'<dt>{label}</dt><dd>{escape(kwery_display(item[key]))}</dd>'
+                        for key, label in KWERY_LABELS if key in item and item[key] is not None)
         target_options = ''.join(f'<option value="{c["id"]}">{escape(c["name"])}</option>'
                                  for c in categories if c['id'] != category)
         move = self.product_form('move', f'<label>Zielkategorie<select name="target" required>{target_options}'

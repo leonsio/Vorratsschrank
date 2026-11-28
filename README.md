@@ -101,6 +101,18 @@ sudo journalctl -u barcode-vorrat -f
 
 ### Produktdaten
 
+Optional kann die [Kwery API](https://docs.kwery.co/) für unvollständige Produktdaten genutzt werden. Nach erfolglosen direkten Shop-Abfragen wird zuerst Amazon per GTIN gesucht; nur bei einem definitiven fehlenden oder nicht verifizierten Treffer folgt idealo. Vorhandene vollständige Shop-Daten benötigen keinen kostenpflichtigen Abruf. Danach bleiben Brave und Open Food Facts als Rückfallquellen erhalten. In `/etc/barcode-vorrat/config.json` lokal ergänzen:
+
+```json
+"kwery": {
+  "enabled": true,
+  "api_key": "DEIN_KWERY_API_KEY",
+  "credit_limit": 900
+}
+```
+
+Danach `sudo systemctl restart barcode-vorrat`. Die Integration ist standardmäßig deaktiviert. Pro abgesendeter Anfrage wird vorsorglich ein Credit im persistenten Gesamtbudget reserviert (kein Monatsreset); nur explizite Abrechnungsdaten oder reine API-Cache-Treffer geben die Differenz frei. Das ist ein konservatives lokales Limit und kein echter Kontostand. Positive GTIN-Treffer bleiben dauerhaft lokal gespeichert, Negativtreffer 30 Tage; bei laufenden Jobs wird deren ID wiederverwendet. Bei HTTP 401/402 stoppt Kwery bis zum Dienstneustart. API-Schlüssel niemals ins Repository übernehmen. Die GTIN im Produkt selbst muss passen; Bilder werden ausschließlich von freigegebenen Amazon-/Idealo-CDNs geladen. Zusätzliche Produktinformationen (Hersteller, Beschreibung, Zutaten, Merkmale, Spezifikationen, Preisstand, Bewertungen, Datenstand und Vertrauenswerte) werden in getrennten `kwery_*`-Metadatenfeldern gespeichert und in WebGUI, Touch-Detailansicht und REST/MQTT ausgegeben. Preise sind historische Momentaufnahmen. Die SQLite-Datei `lookup-rate.sqlite3` enthält lokale Nutzung und Kwery-Cache; für das bestehende Produktbackup sind die Produktmetadaten in `inventory.sqlite3` enthalten.
+
 Optional kann nach erfolglosen Shop-Abfragen die Brave Search API genutzt werden. Sie sucht nach der exakten EAN und prüft bis zu fünf freigegebene Produktseiten auf einen explizit passenden Barcode; Such-Snippets und Bilddateinamen allein werden nicht als Nachweis akzeptiert. Danach folgt weiterhin Open Food Facts. Der Schlüssel gehört ausschließlich in die lokale `/etc/barcode-vorrat/config.json`, nicht ins Repository. Unter [Brave Search API](https://api-dashboard.search.brave.com/) einen Schlüssel erstellen und diesen JSON-Abschnitt ergänzen:
 
 ```json

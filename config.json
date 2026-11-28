@@ -19,6 +19,11 @@
   "uart_gap_ms": 200,
   "lookup_contact": "",
   "shop_lookup": true,
+  "kwery": {
+    "enabled": false,
+    "api_key": "",
+    "credit_limit": 900
+  },
   "web_search": {
     "enabled": false,
     "api_key": "",

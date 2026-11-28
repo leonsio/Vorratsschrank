@@ -1,7 +1,7 @@
 from functools import lru_cache
 from textwrap import wrap
 
-from images import product_image
+from images import product_image, KWERY_LABELS, kwery_display
 from PIL import Image, ImageDraw, ImageFont
 
 
@@ -173,6 +173,9 @@ class Screen:
                            ('source', 'Quelle')):
             if item.get(key):
                 lines.extend(wrap(f'{label} · {item[key]}', 34))
+        for key, label in KWERY_LABELS:
+            if key in item and item[key] is not None:
+                lines.extend(wrap(f'{label} · {kwery_display(item[key])}', 34))
         if not lines:
             lines = ['Produktdaten werden gesucht …' if ean in app.pending else 'Keine weiteren Produktdaten']
         page, pages, visible = app.paginate(lines, 4)

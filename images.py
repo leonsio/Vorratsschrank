@@ -70,15 +70,64 @@ WEB_IMAGE_HOSTS = ('cdn.shopify.com', 'cdn.myshoptet.com', 'm.media-amazon.com',
                    'cdn.idealo.com', 'cdn.idealo.de', 'media.kaufland.de')
 
 
+KWERY_IMAGE_HOSTS = {'m.media-amazon.com', 'images-na.ssl-images-amazon.com',
+                     'images-eu.ssl-images-amazon.com', 'images.amazon.com',
+                     'cdn.idealo.com', 'cdn.idealo.de'}
+KWERY_LABELS = (
+    ('kwery_source', 'Kwery-Anbieter'), ('kwery_gtin', 'Kwery-GTIN'),
+    ('kwery_product_id', 'Produkt-ID'), ('kwery_brand', 'Marke (Kwery)'),
+    ('kwery_manufacturer', 'Hersteller'), ('kwery_description', 'Beschreibung'),
+    ('kwery_ingredients', 'Zutaten (Kwery)'), ('kwery_categories', 'Kategorien (Kwery)'),
+    ('kwery_product_type', 'Produkttyp'), ('kwery_weight', 'Gewicht'),
+    ('kwery_dimensions', 'Abmessungen'), ('kwery_variant', 'Variante'),
+    ('kwery_model_number', 'Modellnummer'), ('kwery_important_information', 'Wichtige Hinweise'),
+    ('kwery_features', 'Merkmale'), ('kwery_specs', 'Produkteigenschaften'),
+    ('kwery_product_details', 'Produktdetails'), ('kwery_rating', 'Bewertung (Rohwert)'),
+    ('kwery_rating_count', 'Anzahl Bewertungen'), ('kwery_price', 'Preis bei Abruf'),
+    ('kwery_currency', 'Währung'), ('kwery_trust_score', 'Kwery-Vertrauenswert'),
+    ('kwery_identity', 'Kwery-Identität'), ('kwery_observed_at', 'Datenstand'),
+    ('kwery_url', 'Kwery-Produktseite'),
+)
+
+
+def kwery_display(value):
+    if isinstance(value, dict):
+        return '; '.join(f'{key}: {kwery_display(item)}' for key, item in value.items())
+    if isinstance(value, list):
+        return '; '.join(kwery_display(item) for item in value)
+    return str(value)
+
+
+def bounded_field(value, depth=0):
+    if depth > 3 or value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, str):
+        return text_value(value, 2000) or None
+    if isinstance(value, (int, float)):
+        return value
+    if isinstance(value, list):
+        return [v for item in value[:40] if (v := bounded_field(item, depth + 1)) is not None] or None
+    if isinstance(value, dict):
+        return {str(k)[:120]: v for k, item in list(value.items())[:50]
+                if (v := bounded_field(item, depth + 1)) is not None} or None
+    return None
+
+
 class Images:
     def __init__(self, directory, contact='', shops=True, *, throttle=False, stop=None,
-                 web_search=None):
+                 web_search=None, kwery=None):
         self.root = Path(directory)
         self.root.mkdir(parents=True, exist_ok=True)
         self.shops = shops
         self.stop = stop
         self.throttle = throttle
         self.retry_at = None
+        kw = kwery if isinstance(kwery, dict) else {}
+        self.kwery_key = str(kw.get('api_key') or '').strip() if kw.get('enabled') is True else ''
+        self.kwery_limit = kw.get('credit_limit', 900)
+        if type(self.kwery_limit) is not int or self.kwery_limit < 0:
+            self.kwery_limit = 900
+        self.kwery_disabled = False
         search = web_search if isinstance(web_search, dict) else {}
         self.web_key = str(search.get('api_key') or '').strip() if search.get('enabled') is True else ''
         self.web_enabled = search.get('enabled') is True
@@ -92,10 +141,12 @@ class Images:
                                   if isinstance(host, str) and re.fullmatch(r'[a-zA-Z0-9-]+(?:\.[a-zA-Z0-9-]+)+', host)
                                   and not host.rsplit('.', 1)[-1].isdigit())
         self.rate_db = self.root.parent / 'lookup-rate.sqlite3'
-        if throttle or self.web_enabled:
+        if throttle or self.web_enabled or self.kwery_key:
             with closing(sqlite3.connect(self.rate_db)) as db, db:
                 db.execute('CREATE TABLE IF NOT EXISTS providers (host TEXT PRIMARY KEY, next_request REAL NOT NULL, paused_until REAL NOT NULL)')
                 db.execute('CREATE TABLE IF NOT EXISTS web_usage (month TEXT PRIMARY KEY, calls INTEGER NOT NULL)')
+                db.execute('CREATE TABLE IF NOT EXISTS kwery_usage (id INTEGER PRIMARY KEY CHECK(id=1), calls INTEGER NOT NULL, reserved REAL NOT NULL)')
+                db.execute('CREATE TABLE IF NOT EXISTS kwery_cache (source TEXT NOT NULL, gtin TEXT NOT NULL, state TEXT NOT NULL, payload TEXT NOT NULL, updated REAL NOT NULL, PRIMARY KEY(source,gtin))')
         if self.web_enabled and not self.web_key:
             logging.warning('Brave-Websuche aktiviert, aber API-Schlüssel fehlt')
         self.session = requests.Session()
@@ -144,10 +195,10 @@ class Images:
     def note_pause(self, until):
         self.retry_at = min(self.retry_at, until) if self.retry_at is not None else until
 
-    def request(self, url, **kwargs):
+    def request(self, url, *, method='GET', **kwargs):
         host = self.provider(url)
         self.before_request(host)
-        response = self.session.get(url, **kwargs)
+        response = (self.session.post(url, **kwargs) if method == 'POST' else self.session.get(url, **kwargs))
         if self.throttle and response.status_code in (403, 429, 503):
             now = time.time()
             until = now + 900
@@ -225,13 +276,17 @@ class Images:
     def image_metadata(source, page, url):
         return dict(image_source=source, image_source_url=page, image_url=url)
 
-    def lookup(self, ean, replace_image=False, preserve_shop_image=False):
+    def lookup(self, ean, replace_image=False, preserve_shop_image=False, allow_kwery=True):
         self.retry_at = None
         logging.info('EAN %s: Produktsuche (Bild erneuern: %s)', ean, replace_image)
         shop, saved = self.shop_lookup(ean, replace_image) if self.shops else ({}, False)
         self.check_stop()
         need_image = not self.cached(ean) or (replace_image and not
                      (self.root / (ean + '.manual.jpg')).is_file())
+        if self.shops and self.kwery_key and allow_kwery and not (shop.get('name') and (saved or not need_image)):
+            found, kwery_saved = self.kwery_lookup(ean, replace_image, download_image=not saved)
+            shop = {**shop, **found}
+            saved = saved or kwery_saved
         if self.shops and self.web_key and not (shop.get('name') and (saved or not need_image)):
             found, web_saved = self.web_lookup(ean, replace_image)
             shop = {**found, **shop}
@@ -593,6 +648,208 @@ class Images:
             except (requests.RequestException, ValueError, TypeError, AttributeError) as error:
                 logging.info('EAN %s: %s API nicht verfügbar: %s', ean, source, error)
         return fallback, False
+
+    def kwery_cached(self, source, code):
+        with closing(sqlite3.connect(self.rate_db)) as db:
+            row = db.execute('SELECT state,payload,updated FROM kwery_cache WHERE source=? AND gtin=?',
+                             (source, code)).fetchone()
+        if row and (row[0] in ('found', 'pending') or time.time() - row[2] <
+                    (30 * 86400 if row[0] == 'miss' else 86400)):
+            return row[0], json.loads(row[1])
+        return None, {}
+
+    def kwery_save(self, source, code, state, payload):
+        with closing(sqlite3.connect(self.rate_db)) as db, db:
+            db.execute('INSERT OR REPLACE INTO kwery_cache VALUES (?,?,?,?,?)',
+                       (source, code, state, json.dumps(payload, ensure_ascii=False), time.time()))
+
+    def kwery_reserve(self):
+        # Reserve one whole credit per submission, even for cheaper sources.
+        # Unknown charges remain reserved; this is a conservative lifetime cap.
+        with closing(sqlite3.connect(self.rate_db)) as db, db:
+            db.execute('BEGIN IMMEDIATE')
+            calls, used = db.execute('SELECT calls,reserved FROM kwery_usage WHERE id=1').fetchone() or (0, 0)
+            if used + 1 > self.kwery_limit:
+                logging.info('Kwery: lokales Gesamtlimit erreicht (%s/%s)', used, self.kwery_limit)
+                return False
+            db.execute('INSERT OR REPLACE INTO kwery_usage VALUES (1,?,?)', (calls + 1, used + 1))
+            logging.info('Kwery: Anfragen %d, maximal reservierte Credits %.2f/%d',
+                         calls + 1, used + 1, self.kwery_limit)
+            return True
+
+    def kwery_settle(self, response):
+        # Only refund when the API explicitly reports the charge, or all results are cached.
+        charged = (response.get('job') or {}).get('credits_charged')
+        rows = response.get('results') or []
+        if charged is None and rows and all(isinstance(r, dict) and r.get('served_from') == 'cache' for r in rows):
+            charged = 0
+        if type(charged) in (int, float) and 0 <= charged <= 1:
+            with closing(sqlite3.connect(self.rate_db)) as db, db:
+                db.execute('UPDATE kwery_usage SET reserved=MAX(0,reserved-?) WHERE id=1', (1-charged,))
+
+    def kwery_job(self, source, code):
+        state, cached = self.kwery_cached(source, code)
+        if state in ('found', 'miss'):
+            logging.info('EAN %s: Kwery/%s lokaler Cache (%s)', code, source, state)
+            return state, cached
+        if state == 'error' or self.kwery_disabled:
+            return 'error', {}
+        base = 'https://api.kwery.co/job'
+        headers = {'Authorization': 'Bearer ' + self.kwery_key, 'Accept': 'application/json'}
+        self.check_stop()
+        pending = state == 'pending'
+        job_id = cached.get('job_id', '')
+        if pending and not re.fullmatch(r'[A-Za-z0-9_-]{1,128}', job_id):
+            self.kwery_save(source, code, 'error', {})
+            return 'error', {}
+        if pending and time.time() - cached.get('created', 0) > 86400:
+            self.kwery_save(source, code, 'error', {})
+            return 'error', {}
+        if not pending:
+            if not self.kwery_reserve():
+                return 'error', {}
+            # Persist an attempt before submitting, so an ambiguous network failure
+            # or power loss cannot immediately issue a duplicate paid request.
+            self.kwery_save(source, code, 'error', {})
+        try:
+            if pending:
+                response = self.request(base + '/' + job_id, params={'wait': 10}, headers=headers,
+                                        timeout=(3, 18), allow_redirects=False)
+            else:
+                logging.info('EAN %s: Kwery/%s GTIN-Suche', code, source)
+                response = self.request(base, method='POST', headers=headers,
+                                        json={'source': source, 'country': 'de', 'key': 'gtin',
+                                              'values': [code], 'wait': 10, 'max_pages': 1,
+                                              'max_age': 86400, 'not_found_max_age': 30},
+                                        timeout=(3, 18), allow_redirects=False)
+            with response:
+                if response.status_code in (401, 402):
+                    self.kwery_disabled = True
+                    logging.warning('Kwery: HTTP %s, bis Dienstneustart deaktiviert', response.status_code)
+                    return 'error', {}
+                if response.status_code != 200:
+                    response.raise_for_status()
+                    return 'error', {}
+                data = response.json()
+            if data.get('error'):
+                logging.info('EAN %s: Kwery/%s API-Fehler', code, source)
+                if 'credit' in str(data.get('message', '')).lower():
+                    self.kwery_disabled = True
+                self.kwery_save(source, code, 'error', {})
+                return 'error', {}
+            rows = data.get('results') or []
+            if not rows:
+                job = data.get('job') or {}
+                job_id = job.get('_id', job_id)
+                if isinstance(job_id, str) and re.fullmatch(r'[A-Za-z0-9_-]{1,128}', job_id):
+                    self.kwery_save(source, code, 'pending', {
+                        'job_id': job_id, 'created': cached.get('created', time.time())})
+                    self.note_pause(time.time() + 30)
+                    logging.info('EAN %s: Kwery/%s Job wartet auf Ergebnis', code, source)
+                    return 'pending', {}
+                return 'error', {}
+            # Only one returned entry may match the submitted source and GTIN.
+            matching = [r for r in rows if isinstance(r, dict) and isinstance(r.get('query'), dict)
+                        and r['query'].get('source') == source and r['query'].get('country') == 'de'
+                        and r['query'].get('key') == 'gtin'
+                        and self.code_matches(r['query'].get('value'), code)]
+            self.kwery_settle(data)
+            if len(matching) != 1 or matching[0].get('success') is not True:
+                self.kwery_save(source, code, 'error', {})
+                return 'error', {}
+            row = matching[0]
+            content = row.get('content')
+            if row.get('reason') == 'not found':
+                self.kwery_save(source, code, 'miss', {})
+                return 'miss', {}
+            if not isinstance(content, dict):
+                self.kwery_save(source, code, 'error', {})
+                return 'error', {}
+            trust = row.get('trust') or {}
+            identity = (trust.get('components') or {}).get('identity')
+            # GTIN must occur in the returned product, not just in the echoed query.
+            if (not self.code_matches(content.get('gtin'), code) or
+                    not self.name_value(content.get('name')) or
+                    (type(identity) in (int, float) and identity < .8)):
+                logging.info('EAN %s: Kwery/%s Treffer abgelehnt (GTIN/Titel/Identität)', code, source)
+                self.kwery_save(source, code, 'miss', {})
+                return 'miss', {}
+            # Store only relevant product fields, not thousands of seller offers.
+            keys = ('gtin', 'name', 'url', 'product_id', 'brand_name', 'manufacturer',
+                    'description', 'ingredients', 'categories', 'category', 'product_type',
+                    'weight', 'dimensions', 'variant', 'model_number', 'important_information',
+                    'features', 'specs', 'product_details', 'product_overview', 'rating',
+                    'rating_count', 'currency', 'price_min', 'buybox', 'image_url', 'image_urls')
+            clean = {k: v for k in keys if (v := bounded_field(content.get(k))) is not None}
+            # Price snapshot only; never use other sellers' titles or logos.
+            if isinstance(clean.get('buybox'), dict):
+                clean['buybox'] = {'price': clean['buybox'].get('price')}
+            payload = {'content': clean, 'trust_score': bounded_field(trust.get('score')),
+                       'identity': bounded_field(identity),
+                       'observed_at': bounded_field(row.get('observed_at') or row.get('updated_at'))}
+            self.kwery_save(source, code, 'found', payload)
+            return 'found', payload
+        except (requests.RequestException, ValueError, TypeError, AttributeError) as error:
+            # Do not log request headers or server bodies containing credentials.
+            logging.info('EAN %s: Kwery/%s nicht verfügbar (%s)', code, source, type(error).__name__)
+            return 'error', {}
+
+    def kwery_lookup(self, ean, replace_image=False, download_image=True):
+        code = self.search_codes(ean)[0]
+        if len(code) != 13:
+            logging.info('EAN %s: Kwery übersprungen (GTIN-13 erforderlich)', ean)
+            return {}, False
+        for source in ('amazon', 'idealo'):
+            state, payload = self.kwery_job(source, code)
+            if state == 'miss':
+                continue
+            if state != 'found':
+                # Don't spend a second credit while Amazon has an unfinished job,
+                # or while authentication, budget or API availability is unclear.
+                return {}, False
+            content = payload['content']
+            name = self.name_value(content.get('name'))
+            hosts = {'amazon.de'} if source == 'amazon' else {'idealo.de'}
+            link = content.get('url', '')
+            if not self.approved_url(link, hosts):
+                link = ''
+            label = 'Kwery/Amazon' if source == 'amazon' else 'Kwery/idealo'
+            result = dict(name=name, name_source=label, name_source_url=link,
+                          source=label, source_url=link, kwery_source=label,
+                          kwery_url=link, kwery_gtin=content.get('gtin'))
+            fields = {
+                'product_id': 'product_id', 'brand': 'brand_name', 'manufacturer': 'manufacturer',
+                'description': 'description', 'ingredients': 'ingredients', 'categories': 'categories',
+                'product_type': 'product_type', 'weight': 'weight', 'dimensions': 'dimensions',
+                'variant': 'variant', 'model_number': 'model_number',
+                'important_information': 'important_information', 'features': 'features',
+                'specs': 'specs', 'product_details': 'product_details', 'rating': 'rating',
+                'rating_count': 'rating_count', 'currency': 'currency',
+            }
+            result.update({'kwery_' + k: content[v] for k, v in fields.items() if v in content})
+            result['kwery_price'] = ((content.get('buybox') or {}).get('price')
+                                     if source == 'amazon' else content.get('price_min'))
+            result.update(kwery_trust_score=payload.get('trust_score'), kwery_identity=payload.get('identity'),
+                          kwery_observed_at=payload.get('observed_at'))
+            if content.get('brand_name'):
+                result['brand'] = text_value(content['brand_name'])
+            urls = content.get('image_urls') or []
+            if not isinstance(urls, list):
+                urls = []
+            urls = [content.get('image_url')] + urls
+            urls = list(dict.fromkeys(u for u in urls if isinstance(u, str) and
+                                      self.approved_url(u, KWERY_IMAGE_HOSTS)))
+            if urls:
+                result['kwery_image_urls'] = urls[:10]
+            result = {k: v for k, v in result.items() if v is not None and v != ''}
+            logging.info('EAN %s: %s GTIN-Treffer %s, %d Bild-URLs', ean, label, name, len(urls))
+            image = self.cache_image(ean, urls[:5], replace_image,
+                                     approved_hosts=KWERY_IMAGE_HOSTS) if download_image else ''
+            if image:
+                result.update(self.image_metadata(label, link, image))
+            # A verified Amazon product is a hit even if its image download fails.
+            return result, bool(image)
+        return {}, False
 
     @staticmethod
     def approved_url(url, hosts):
